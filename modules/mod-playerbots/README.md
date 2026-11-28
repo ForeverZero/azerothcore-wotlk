@@ -12,6 +12,9 @@ If you are solo, a party is created automatically.
 When the party is full, the leader's next add command converts it to a raid and adds the bot.
 The command fails when the raid reaches 40 members.
 
+`.pb add role <tank/healer/dps>` randomly chooses an available class on your faction and a specialization
+for that role. The bot is initialized with the selected specialization before it joins your group.
+
 Enter `.pb init` with one of your bots selected to initialize that bot. Clear your target to initialize all bots
 you summoned. Initialization synchronizes their levels to yours, resets talents, and spends the active spec's points
 using the bot's assigned WotLK PvE build, starting with its primary tree. It learns class quest and trainer spells

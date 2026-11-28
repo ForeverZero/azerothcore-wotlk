@@ -246,7 +246,7 @@ std::optional<Position> FindNearbyBotPosition(Player const& owner, float radius)
 
 bool InitBot(Player& bot, uint8 level, BotTalentBuild const& build);
 
-bool AddBot(ChatHandler& handler, ClassName const& className)
+bool AddBot(ChatHandler& handler, ClassName const* requestedClass, BotRole role)
 {
     Player* owner = handler.GetPlayer();
     if (!owner)
@@ -273,10 +273,33 @@ bool AddBot(ChatHandler& handler, ClassName const& className)
         return false;
     }
 
-    uint8 const race = FindRace(*owner, className.Id);
-    BotTalentBuild const* build = SelectRandomBuild(className.Id, BotRole::Dps);
-    std::string const name = build ? GenerateBotName(*build) : std::string{};
-    if (!race || name.empty())
+    struct SummonChoice
+    {
+        ClassName const* Class;
+        BotTalentBuild const* Build;
+        uint8 Race;
+    };
+    std::vector<SummonChoice> choices;
+    for (ClassName const& candidate : ClassNames)
+    {
+        if (requestedClass && requestedClass != &candidate)
+            continue;
+
+        uint8 const race = FindRace(*owner, candidate.Id);
+        if (race)
+            if (BotTalentBuild const* build = SelectRandomBuild(candidate.Id, role))
+                choices.push_back({ &candidate, build, race });
+    }
+
+    if (choices.empty())
+    {
+        handler.SendErrorMessage("PlayerBots: no available class on your faction supports the requested role.");
+        return false;
+    }
+
+    auto const& [className, build, race] = choices[urand(0, static_cast<uint32>(choices.size() - 1))];
+    std::string const name = GenerateBotName(*build);
+    if (name.empty())
     {
         handler.SendErrorMessage("PlayerBots: could not initialize the requested character.");
         return false;
@@ -285,7 +308,7 @@ bool AddBot(ChatHandler& handler, ClassName const& className)
     auto session = std::make_unique<WorldSession>(0, std::string{}, 0, nullptr, SEC_PLAYER,
         EXPANSION_WRATH_OF_THE_LICH_KING, 0, owner->GetSession()->GetSessionDbcLocale(), 0, false, false, 0);
     auto bot = std::make_unique<Player>(session.get());
-    CharacterCreateInfo createInfo(name, race, className.Id, urand(0, 1) ? GENDER_MALE : GENDER_FEMALE);
+    CharacterCreateInfo createInfo(name, race, className->Id, urand(0, 1) ? GENDER_MALE : GENDER_FEMALE);
     ObjectGuid::LowType const lowGuid = sObjectMgr->GetGenerator<HighGuid::Player>().Generate();
     Position position = FindNearbyBotPosition(*owner, 10.0f).value_or(owner->GetPosition());
     position.SetOrientation(frand(0.0f, 2.0f * float(M_PI)));
@@ -377,7 +400,7 @@ bool AddBot(ChatHandler& handler, ClassName const& className)
 
     party.Members.emplace_back(std::move(session), *build);
     group->BroadcastGroupUpdate();
-    handler.PSendSysMessage("PlayerBots: {} ({} {}) joined your group.", name, build->Name, className.English);
+    handler.PSendSysMessage("PlayerBots: {} ({} {}) joined your group.", name, build->Name, className->English);
     return true;
 }
 
@@ -1111,7 +1134,8 @@ public:
     {
         static ChatCommandTable const addCommands =
         {
-            { "class", HandleAddClass, SEC_PLAYER, Console::No }
+            { "class", HandleAddClass, SEC_PLAYER, Console::No },
+            { "role", HandleAddRole, SEC_PLAYER, Console::No }
         };
 
         static ChatCommandTable const roleCommands =
@@ -1140,17 +1164,37 @@ private:
         return argument.substr(first, argument.find_last_not_of(whitespace) - first + 1);
     }
 
+    static std::optional<BotRole> ParseRole(std::string_view argument)
+    {
+        if (argument == "dps")
+            return BotRole::Dps;
+
+        if (argument == "tank")
+            return BotRole::Tank;
+
+        if (argument == "healer")
+            return BotRole::Healer;
+
+        return std::nullopt;
+    }
+
+    static bool HandleAddRole(ChatHandler* handler, Tail args)
+    {
+        std::optional<BotRole> const role = ParseRole(TrimArgument(args));
+        if (!role)
+        {
+            handler->SendErrorMessage("PlayerBots: usage: .pb add role <tank/healer/dps>");
+            return false;
+        }
+
+        return AddBot(*handler, nullptr, *role);
+    }
+
     static bool HandleRoleSet(ChatHandler* handler, Tail args)
     {
         std::string_view const requestedRole = TrimArgument(args);
-        BotRole role;
-        if (requestedRole == "dps")
-            role = BotRole::Dps;
-        else if (requestedRole == "tank")
-            role = BotRole::Tank;
-        else if (requestedRole == "healer")
-            role = BotRole::Healer;
-        else
+        std::optional<BotRole> const role = ParseRole(requestedRole);
+        if (!role)
         {
             handler->SendErrorMessage("PlayerBots: usage: .pb role set <dps/tank/healer>");
             return false;
@@ -1170,7 +1214,7 @@ private:
             return false;
         }
 
-        BotTalentBuild const* build = SelectRandomBuild(bot->Build->Class, role);
+        BotTalentBuild const* build = SelectRandomBuild(bot->Build->Class, *role);
         if (!build)
         {
             handler->SendErrorMessage("PlayerBots: {} cannot take the {} role.", player->GetName(), requestedRole);
@@ -1263,7 +1307,7 @@ private:
                     return std::tolower(left) == std::tolower(right);
                 }))
             {
-                return AddBot(*handler, className);
+                return AddBot(*handler, &className, BotRole::Dps);
             }
         }
 
