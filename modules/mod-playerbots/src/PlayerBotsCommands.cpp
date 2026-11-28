@@ -35,6 +35,7 @@
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "PlayerBotEquipment.h"
 #include "PlayerBotTalents.h"
 #include "PlayerScript.h"
 #include "QueryPackets.h"
@@ -581,9 +582,129 @@ void RestoreBotSpells(Player& bot, BotTalentBuild const& build)
     TrainBotSpells(bot, trainers);
 }
 
+std::size_t GetEquipmentLevelIndex(uint8 level)
+{
+    auto const& levels = PlayerBots::EquipmentLevels;
+    auto const upper = std::ranges::upper_bound(levels, level);
+    return upper == levels.begin() ? 0 : static_cast<std::size_t>(upper - levels.begin() - 1);
+}
+
+PlayerBots::EquipmentItems const* FindBotEquipment(BotTalentBuild const& build, uint8 level)
+{
+    auto const entry = std::ranges::find_if(PlayerBots::EquipmentTemplates, [&](PlayerBots::BotEquipment const& gear)
+    {
+        return gear.Class == build.Class && gear.Specialization == build.Abbreviation;
+    });
+    if (entry == std::ranges::end(PlayerBots::EquipmentTemplates))
+        return nullptr;
+
+    return &entry->Levels[GetEquipmentLevelIndex(level)];
+}
+
+Item* EquipBotItem(Player& bot, uint8 slot, ItemTemplate const& itemTemplate)
+{
+    if (itemTemplate.Class == ITEM_CLASS_WEAPON)
+        if (uint32 skill = itemTemplate.GetSkill(); skill && !bot.HasSkill(skill))
+            bot.LearnDefaultSkill(skill, 0);
+
+    uint32 const quantity = itemTemplate.InventoryType == INVTYPE_THROWN ? itemTemplate.GetMaxStackSize() : 1;
+    std::unique_ptr<Item> item(Item::CreateItem(itemTemplate.ItemId, quantity, &bot));
+    if (!item)
+        return nullptr;
+
+    uint16 destination = 0;
+    if (bot.CanEquipItem(slot, destination, item.get(), false, false) != EQUIP_ERR_OK)
+    {
+        item->RemoveFromUpdateQueueOf(&bot);
+        return nullptr;
+    }
+
+    return bot.EquipItem(destination, item.release(), true);
+}
+
+uint32 GetBotAmmo(Player const& bot, Item const* ranged)
+{
+    if (!ranged || ranged->GetTemplate()->Class != ITEM_CLASS_WEAPON)
+        return 0;
+
+    auto const& ammo = PlayerBots::AmmoTemplates[GetEquipmentLevelIndex(bot.GetLevel())];
+    switch (ranged->GetTemplate()->SubClass)
+    {
+        case ITEM_SUBCLASS_WEAPON_BOW:
+        case ITEM_SUBCLASS_WEAPON_CROSSBOW:
+            return ammo.Arrow;
+        case ITEM_SUBCLASS_WEAPON_GUN:
+            return ammo.Bullet;
+        default:
+            return 0;
+    }
+}
+
+void RestockBotRanged(Player& bot, BotTalentBuild const& build)
+{
+    if (!bot.IsAlive())
+        return;
+
+    Item* ranged = bot.GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED);
+    if (!ranged)
+    {
+        // An empty stack of thrown weapons disappears from the ranged slot.
+        if (PlayerBots::EquipmentItems const* gear = FindBotEquipment(build, bot.GetLevel()))
+            if (ItemTemplate const* item = sObjectMgr->GetItemTemplate((*gear)[EQUIPMENT_SLOT_RANGED]);
+                item && item->InventoryType == INVTYPE_THROWN)
+                EquipBotItem(bot, EQUIPMENT_SLOT_RANGED, *item);
+
+        return;
+    }
+
+    if (ranged->GetTemplate()->InventoryType == INVTYPE_THROWN)
+    {
+        uint32 const stack = ranged->GetMaxStackCount();
+        if (stack > 1 && ranged->GetCount() <= stack / 4)
+        {
+            ranged->SetCount(stack);
+            ranged->SetState(ITEM_CHANGED, &bot);
+        }
+        else if (stack == 1)
+        {
+            uint32 const maxDurability = ranged->GetUInt32Value(ITEM_FIELD_MAXDURABILITY);
+            if (maxDurability && ranged->GetUInt32Value(ITEM_FIELD_DURABILITY) <= maxDurability / 4)
+                bot.DurabilityRepair(ranged->GetPos(), false, 1.0f, false);
+        }
+
+        return;
+    }
+
+    uint32 const entry = GetBotAmmo(bot, ranged);
+    ItemTemplate const* ammo = entry ? sObjectMgr->GetItemTemplate(entry) : nullptr;
+    if (!ammo || ammo->Class != ITEM_CLASS_PROJECTILE)
+        return;
+
+    uint32 const count = bot.GetItemCount(entry);
+    uint32 const stack = ammo->GetMaxStackSize();
+    bool const ammoSelected = bot.GetUInt32Value(PLAYER_AMMO_ID) == entry;
+    if ((ammoSelected && count > stack / 4) || bot.CanUseAmmo(entry) != EQUIP_ERR_OK)
+        return;
+
+    if (count <= stack / 4 && count < stack)
+    {
+        ItemPosCountVec destination;
+        if (bot.CanStoreNewItem(NULL_BAG, NULL_SLOT, destination, entry, stack - count) == EQUIP_ERR_OK)
+            bot.StoreNewItem(destination, entry, true);
+    }
+
+    if (!ammoSelected && bot.HasItemCount(entry))
+        bot.SetAmmo(entry);
+}
+
 bool InitBot(Player& bot, uint8 level, BotTalentBuild const& build)
 {
+    PlayerBots::EquipmentItems const* gear = FindBotEquipment(build, level);
+    if (!gear)
+        return false;
+
     // Resetting talents can move an offhand item from its equipped slot into inventory.
+    uint32 const oldAmmo = bot.GetUInt32Value(PLAYER_AMMO_ID);
     std::array<ObjectGuid, EQUIPMENT_SLOT_END> equipment{};
     for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
         if (Item const* item = bot.GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
@@ -598,45 +719,25 @@ bool InitBot(Player& bot, uint8 level, BotTalentBuild const& build)
         bot.SetUInt32Value(PLAYER_XP, 0);
     }
 
+    for (ObjectGuid guid : equipment)
+        if (guid)
+            if (Item const* item = bot.GetItemByGuid(guid))
+                bot.DestroyItem(item->GetBagSlot(), item->GetSlot(), true);
+
     ResetBotTalents(bot);
     RestoreBotSpells(bot, build);
     for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+        if (uint32 entry = (*gear)[slot])
+            if (ItemTemplate const* item = sObjectMgr->GetItemTemplate(entry))
+                EquipBotItem(bot, slot, *item);
+
+    if (oldAmmo && oldAmmo != GetBotAmmo(bot, bot.GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED)))
     {
-        if (!equipment[slot])
-            continue;
-
-        Item* item = bot.GetItemByGuid(equipment[slot]);
-        if (!item)
-            continue;
-
-        InventoryResult const useResult = bot.CanUseItem(item, false);
-        if (item->GetTemplate()->RequiredLevel > level ||
-            useResult == EQUIP_ERR_NO_REQUIRED_PROFICIENCY || useResult == EQUIP_ERR_CANT_EQUIP_SKILL)
-        {
-            bot.DestroyItem(item->GetBagSlot(), item->GetSlot(), true);
-            continue;
-        }
-
-        // Losing Dual Wield or Titan's Grip can make FindEquipSlot reject the offhand slot entirely.
-        uint32 const inventoryType = item->GetTemplate()->InventoryType;
-        if (slot == EQUIPMENT_SLOT_OFFHAND &&
-            ((!bot.CanDualWield() && (inventoryType == INVTYPE_WEAPON || inventoryType == INVTYPE_WEAPONOFFHAND)) ||
-             (!bot.CanTitanGrip() && inventoryType == INVTYPE_2HWEAPON)))
-        {
-            bot.DestroyItem(item->GetBagSlot(), item->GetSlot(), true);
-            continue;
-        }
-
-        uint16 dest = 0;
-        if (!bot.GetItemByPos(INVENTORY_SLOT_BAG_0, slot) &&
-            bot.CanEquipItem(slot, dest, item, false, false) == EQUIP_ERR_OK)
-        {
-            bot.RemoveItem(item->GetBagSlot(), item->GetSlot(), true);
-            bot.EquipItem(dest, item, true);
-        }
+        bot.RemoveAmmo();
+        bot.DestroyItemCount(oldAmmo, bot.GetItemCount(oldAmmo), true);
     }
 
-    bot.AutoUnequipOffhandIfNeed();
+    RestockBotRanged(bot, build);
     return true;
 }
 
@@ -979,7 +1080,13 @@ public:
             }
 
             if (Player* player = ObjectAccessor::FindPlayer(update.BotGuid))
-                UpdateBotState(*bot, *player, ObjectAccessor::FindPlayer(update.OwnerGuid), now);
+            {
+                RestockBotRanged(*player, *bot->Build);
+                bot = FindOwnedBot(update.OwnerGuid, update.BotGuid);
+                if (bot)
+                    if (Player* activePlayer = ObjectAccessor::FindPlayer(update.BotGuid))
+                        UpdateBotState(*bot, *activePlayer, ObjectAccessor::FindPlayer(update.OwnerGuid), now);
+            }
         }
     }
 

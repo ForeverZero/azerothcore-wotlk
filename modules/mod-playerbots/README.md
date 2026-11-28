@@ -16,8 +16,18 @@ Enter `.pb init` with one of your bots selected to initialize that bot. Clear yo
 you summoned. Initialization synchronizes their levels to yours, resets talents, and spends the active spec's points
 using the bot's assigned WotLK PvE build, starting with its primary tree. It learns class quest and trainer spells
 available at that level, including trainer ranks unlocked by newly learned talents. It forgets spells above
-the new level and destroys previously equipped items whose level or proficiency requirements are no longer met.
+the new level and replaces equipped gear with the bot's specialization template. Previously equipped items
+are destroyed.
 When a summoner's level changes, the server runs the same initialization on all of their bots in the group.
+
+Equipment templates cover all 31 specialization and role combinations at levels 1, 5, 10, and every five levels
+through 55. A bot uses the highest template level it has reached, including level 55 for higher-level bots.
+Templates rank legal items from the world SQL and client DBCs by PvE stats, weapon damage, and armor.
+Slots without suitable equipment are left empty. Bows and crossbows receive arrows, guns receive bullets,
+and thrown weapons replenish their stack or durability according to their item data.
+
+Regenerate the equipment header with
+`python modules/mod-playerbots/tools/generate_equipment.py --dbc <path-to-3.3.5a-dbc-directory>`.
 
 Select one of your bots and enter `.pb role set <dps/tank/healer>` to assign a role. The server chooses a random
 specialization for that class and role, reruns initialization, and renames the bot to match. The command fails
