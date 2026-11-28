@@ -23,10 +23,12 @@
 #include "InstanceScript.h"
 #include "LFGMgr.h"
 #include "Log.h"
+#include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "ScriptMgr.h"
 #include "World.h"
+#include "WorldSession.h"
 
 namespace lfg
 {
@@ -428,37 +430,32 @@ namespace lfg
         bool leader = false;
         for (LfgRolesMap::const_iterator itRoles = proposalRoles.begin(); itRoles != proposalRoles.end(); ++itRoles)
         {
-            // Assing new leader
-            if (itRoles->second & PLAYER_ROLE_LEADER)
+            Player* player = ObjectAccessor::FindConnectedPlayer(itRoles->first);
+            bool const transient = player && player->GetSession()->IsTransient();
+            // Select the leader from players who can manage the group.
+            if (!transient && (itRoles->second & PLAYER_ROLE_LEADER))
             {
                 if (!leader || !proposal.leader || urand(0, 1))
                     proposal.leader = itRoles->first;
                 leader = true;
             }
-            else if (!leader && (!proposal.leader || urand(0, 1)))
+            else if (!transient && !leader && (!proposal.leader || urand(0, 1)))
                 proposal.leader = itRoles->first;
 
             // Assing player data and roles
             LfgProposalPlayer& data = proposal.players[itRoles->first];
             data.role = itRoles->second;
             data.group = proposalGroups.find(itRoles->first)->second;
-            if (!proposal.isNew && data.group && data.group == proposal.group) // Player from existing group, autoaccept
+            if (transient || (!proposal.isNew && data.group && data.group == proposal.group))
                 data.accept = LFG_ANSWER_AGREE;
 
-            if (!completedEncounters && !proposal.isNew)
+            if (player && !completedEncounters && !proposal.isNew)
             {
                 if (LFGDungeonEntry const* dungeon = sLFGDungeonStore.LookupEntry(proposal.dungeonId))
                 {
-                    if (Player* player = ObjectAccessor::FindConnectedPlayer(itRoles->first))
-                    {
-                        if (player->GetMapId() == static_cast<uint32>(dungeon->MapID))
-                        {
-                            if (InstanceScript* instance = player->GetInstanceScript())
-                            {
-                                completedEncounters = instance->GetCompletedEncounterMask();
-                            }
-                        }
-                    }
+                    if (player->GetMapId() == static_cast<uint32>(dungeon->MapID))
+                        if (InstanceScript* instance = player->GetInstanceScript())
+                            completedEncounters = instance->GetCompletedEncounterMask();
                 }
             }
         }

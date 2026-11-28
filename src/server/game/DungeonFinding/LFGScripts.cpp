@@ -155,11 +155,11 @@ namespace lfg
 
     void LFGGroupScript::OnAddMember(Group* group, ObjectGuid guid)
     {
-        if (Player* player = ObjectAccessor::FindConnectedPlayer(guid); player && player->GetSession()->IsTransient())
-            return;
-
         if (!sLFGMgr->isOptionEnabled(LFG_OPTION_ENABLE_DUNGEON_FINDER | LFG_OPTION_ENABLE_RAID_BROWSER | LFG_OPTION_ENABLE_SEASONAL_BOSSES))
             return;
+
+        if (Player* player = ObjectAccessor::FindConnectedPlayer(guid); player && player->GetSession()->IsTransient())
+            sLFGMgr->SetTeam(guid, player->GetTeamId());
 
         ObjectGuid gguid = group->GetGUID();
         ObjectGuid leader = group->GetLeaderGUID();
@@ -204,9 +204,6 @@ namespace lfg
         (void)kicker;
         (void)reason;
 
-        if (Player* player = ObjectAccessor::FindConnectedPlayer(guid); player && player->GetSession()->IsTransient())
-            return;
-
         if (!sLFGMgr->isOptionEnabled(LFG_OPTION_ENABLE_DUNGEON_FINDER | LFG_OPTION_ENABLE_RAID_BROWSER | LFG_OPTION_ENABLE_SEASONAL_BOSSES))
             return;
 
@@ -238,7 +235,8 @@ namespace lfg
         //  sLFGMgr->LeaveLfg(guid);
 
         // Xinef: only LFG groups can go below
-        if (!isLFG)
+        Player* player = ObjectAccessor::FindConnectedPlayer(guid);
+        if (!isLFG || (player && player->GetSession()->IsTransient()))
             return;
 
         if (state != LFG_STATE_FINISHED_DUNGEON && group) // Need more players to finish the dungeon
@@ -250,7 +248,7 @@ namespace lfg
             }
         }
 
-        if (Player* player = ObjectAccessor::FindConnectedPlayer(guid))
+        if (player)
         {
             // xinef: fixed dungeon deserter
             if (method != GROUP_REMOVEMETHOD_KICK_LFG && state != LFG_STATE_FINISHED_DUNGEON &&

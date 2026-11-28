@@ -19,11 +19,10 @@
     \ingroup u2w
 */
 
-#include "TC9Sidecar.h"
 #include "WorldSession.h"
 #include "AccountMgr.h"
-#include "BattlegroundMgr.h"
 #include "BanMgr.h"
+#include "BattlegroundMgr.h"
 #include "CharacterPackets.h"
 #include "Common.h"
 #include "DatabaseEnv.h"
@@ -33,6 +32,7 @@
 #include "Guild.h"
 #include "GuildMgr.h"
 #include "Hyperlinks.h"
+#include "LFGMgr.h"
 #include "Log.h"
 #include "MapMgr.h"
 #include "Metric.h"
@@ -44,12 +44,13 @@
 #include "PacketUtilities.h"
 #include "Pet.h"
 #include "Player.h"
-#include "Realm.h"
 #include "QueryHolder.h"
+#include "Realm.h"
 #include "ScriptMgr.h"
 #include "SocialMgr.h"
-#include "Transport.h"
+#include "TC9Sidecar.h"
 #include "Tokenize.h"
+#include "Transport.h"
 #include "Vehicle.h"
 #include "WardenWin.h"
 #include "World.h"
@@ -692,6 +693,7 @@ void WorldSession::LogoutPlayer(bool save, bool redirecting)
     if (_player && IsTransient())
     {
         _player->RemoveFromGroup();
+        sLFGMgr->ForgetTransientPlayer(*_player);
         _player->CleanupsBeforeDelete();
         Map* map = _player->GetMap();
         map->RemovePlayerFromMap(_player, true);

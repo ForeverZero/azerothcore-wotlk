@@ -50,6 +50,13 @@ no target.
 A bot goes offline when it is removed from the group. All bots you created go offline when you log out, leave your
 group, or the group disbands. The characters and their group memberships are held in memory.
 
-Spawn bots on the ground in the open world or a regular dungeon or raid. This feature uses local groups and is
-unavailable in clustered worlds, PvP instances, or Dungeon Finder groups. Groups with bots cannot queue together
-for Dungeon Finder, battlegrounds, or arenas.
+Spawn bots on the ground in the open world or a regular dungeon or raid. Summoning uses local groups and is
+unavailable in clustered worlds, PvP instances, or Dungeon Finder groups. Groups with bots cannot queue for
+the Raid Browser, battlegrounds, or arenas.
+
+Queue for Dungeon Finder with bots already in your party. Each bot selects its assigned role and accepts the
+match automatically. Players select their own roles, confirm the match, and remain subject to Dungeon Finder
+eligibility rules. Bots follow their summoner when teleporting into or out of the dungeon.
+
+Leaving the Dungeon Finder party restores the original party as its players leave the run. Each summoner's
+bots leave with them.

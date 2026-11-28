@@ -116,11 +116,28 @@ struct PlayerBot
 struct PartyBots
 {
     ObjectGuid GroupGuid;
+    ObjectGuid PremadeGuid;
+    bool ReturningFromLfg = false;
     uint8 OwnerLevel = 0;
     std::vector<PlayerBot> Members;
 };
 
+struct LfgPremade
+{
+    ObjectGuid Leader;
+    ObjectGuid DungeonGroup;
+    ObjectGuid RestoredGroup;
+    uint32 DungeonMap = 0;
+    uint32 DungeonInstance = 0;
+    Difficulty DungeonDifficulty = DUNGEON_DIFFICULTY_NORMAL;
+    LootMethod Loot = GROUP_LOOT;
+    ItemQualities LootThreshold = ITEM_QUALITY_UNCOMMON;
+    bool Raid = false;
+    std::vector<ObjectGuid> PendingPlayers;
+};
+
 std::unordered_map<ObjectGuid, PartyBots> BotsByOwner;
+std::unordered_map<ObjectGuid, LfgPremade> LfgPremades;
 std::vector<std::unique_ptr<WorldSession>> PendingLogout;
 
 PlayerBot* FindOwnedBot(ObjectGuid ownerGuid, ObjectGuid botGuid)
@@ -183,6 +200,21 @@ BotTalentBuild const* SelectRandomBuild(Classes playerClass, BotRole role)
         return nullptr;
 
     return choices[urand(0, static_cast<uint32>(choices.size() - 1))];
+}
+
+uint8 GetLfgRole(BotRole role)
+{
+    switch (role)
+    {
+        case BotRole::Tank:
+            return lfg::PLAYER_ROLE_TANK;
+        case BotRole::Healer:
+            return lfg::PLAYER_ROLE_HEALER;
+        case BotRole::Dps:
+            return lfg::PLAYER_ROLE_DAMAGE;
+    }
+
+    return lfg::PLAYER_ROLE_NONE;
 }
 
 std::string_view GetRoleAbbreviation(BotRole role)
@@ -383,7 +415,7 @@ bool AddBot(ChatHandler& handler, ClassName const* requestedClass, BotRole role)
     if (group->IsFull())
         group->ConvertToRaid();
 
-    if (group->IsFull() || !group->AddMember(botPlayer))
+    if (group->IsFull() || !group->AddMember(botPlayer, GetLfgRole(build->Role)))
     {
         if (createGroup)
             group->Disband();
@@ -921,6 +953,16 @@ void LeaveBotCombat(PlayerBot& bot, Player& player)
 
 void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now)
 {
+    if (owner && owner->IsBeingTeleportedFar())
+        return;
+
+    if (owner && owner->GetGroup() && player.GetGroup() == owner->GetGroup() && player.GetMap() != owner->GetMap())
+    {
+        LeaveBotCombat(bot, player);
+        UpdateFollow(bot, player, *owner, now);
+        return;
+    }
+
     if (!owner || !player.IsAlive())
     {
         LeaveBotCombat(bot, player);
@@ -978,6 +1020,158 @@ void LogOutPendingBots()
     }
 }
 
+void TrackDungeonGroup(PartyBots& party, Group const& group, Player const* owner = nullptr)
+{
+    auto premade = LfgPremades.find(party.PremadeGuid);
+    if (premade == LfgPremades.end())
+        return;
+
+    party.GroupGuid = group.GetGUID();
+    LfgPremade& snapshot = premade->second;
+    snapshot.DungeonGroup = group.GetGUID();
+    if (uint32 map = sLFGMgr->GetDungeonMapId(group.GetGUID()); map && map != snapshot.DungeonMap)
+    {
+        snapshot.DungeonMap = map;
+        snapshot.DungeonInstance = 0;
+    }
+
+    if (owner && owner->GetMapId() == snapshot.DungeonMap && owner->GetMap()->IsDungeon())
+        snapshot.DungeonInstance = owner->GetInstanceId();
+}
+
+bool ReadyToRestore(Player& player, LfgPremade const& premade)
+{
+    if (player.IsBeingTeleportedFar())
+        return false;
+
+    if (premade.DungeonMap && player.GetMapId() == premade.DungeonMap && player.GetMap()->IsDungeon() &&
+        (!premade.DungeonInstance || player.GetInstanceId() == premade.DungeonInstance))
+    {
+        if (player.GetGroup() && player.GetGroup()->GetGUID() == premade.DungeonGroup)
+            return false;
+
+        player.TeleportToEntryPoint();
+        return false;
+    }
+
+    return true;
+}
+
+void RestoreLfgPremades()
+{
+    // Group teardown hooks only mark members. Recreate or rejoin parties after the LFG operation has finished.
+    for (auto& [ownerGuid, party] : BotsByOwner)
+    {
+        Player* owner = ObjectAccessor::FindPlayer(ownerGuid);
+        if (!owner || !party.PremadeGuid)
+            continue;
+
+        auto entry = LfgPremades.find(party.PremadeGuid);
+        if (entry == LfgPremades.end())
+            continue;
+
+        LfgPremade& premade = entry->second;
+        Group* current = owner->GetGroup();
+        if (current && current->isLFGGroup() && !party.ReturningFromLfg)
+        {
+            TrackDungeonGroup(party, *current, owner);
+            continue;
+        }
+
+        if (!party.ReturningFromLfg || !ReadyToRestore(*owner, premade))
+            continue;
+
+        Group* restored = sGroupMgr->GetGroupByGUID(premade.RestoredGroup.GetCounter());
+        if ((current && current != restored) || (restored && restored->isLFGGroup()))
+            continue;
+
+        if (!restored)
+        {
+            restored = new Group();
+            if (!restored->Create(owner))
+            {
+                delete restored;
+                continue;
+            }
+
+            sGroupMgr->AddGroup(restored);
+            premade.RestoredGroup = restored->GetGUID();
+            if (premade.Raid)
+                restored->ConvertToRaid();
+
+            restored->SetDungeonDifficulty(premade.DungeonDifficulty);
+            restored->SetLootMethod(premade.Loot);
+            restored->SetLootThreshold(premade.LootThreshold);
+        }
+        else if (!current && !restored->AddMember(owner))
+            continue;
+
+        bool allRestored = true;
+        for (PlayerBot& bot : party.Members)
+        {
+            Player* player = bot.Session->GetPlayer();
+            if (!player || player->GetGroup() == restored)
+                continue;
+
+            if (Group* group = player->GetGroup(); group && group->GetGUID() == premade.DungeonGroup)
+            {
+                ObjectGuid const guid = player->GetGUID();
+                player->RemoveFromGroup();
+                player = ObjectAccessor::FindPlayer(guid);
+                if (!player)
+                    continue;
+            }
+
+            if (player->GetGroup() || !restored->AddMember(player, GetLfgRole(bot.Build->Role)))
+                allRestored = false;
+        }
+
+        if (allRestored)
+        {
+            party.GroupGuid = restored->GetGUID();
+            party.PremadeGuid.Clear();
+            party.ReturningFromLfg = false;
+        }
+    }
+
+    for (auto it = LfgPremades.begin(); it != LfgPremades.end();)
+    {
+        LfgPremade& premade = it->second;
+        Group* restored = sGroupMgr->GetGroupByGUID(premade.RestoredGroup.GetCounter());
+        if (restored && !restored->isLFGGroup())
+        {
+            std::erase_if(premade.PendingPlayers, [&](ObjectGuid guid)
+            {
+                Player* player = ObjectAccessor::FindPlayer(guid);
+                if (!player)
+                    return !sGroupMgr->GetGroupByGUID(premade.DungeonGroup.GetCounter());
+
+                Group* group = player->GetGroup();
+                if (group)
+                    return group->GetGUID() != premade.DungeonGroup;
+
+                return ReadyToRestore(*player, premade) && !restored->IsFull() && restored->AddMember(player);
+            });
+            if (premade.Leader && restored->IsMember(premade.Leader))
+            {
+                if (!restored->IsLeader(premade.Leader))
+                    restored->ChangeLeader(premade.Leader);
+
+                premade.Leader.Clear();
+            }
+        }
+
+        bool const hasPendingBots = std::ranges::any_of(BotsByOwner, [&](auto const& owned)
+        {
+            return owned.second.PremadeGuid == it->first;
+        });
+        if (!hasPendingBots && (!restored || restored->isLFGGroup() || premade.PendingPlayers.empty()))
+            it = LfgPremades.erase(it);
+        else
+            ++it;
+    }
+}
+
 class PlayerBotsOwnerEvents final : public PlayerScript
 {
 public:
@@ -989,14 +1183,42 @@ public:
         QueueOwnerLogout(player->GetGUID());
     }
 
-    bool OnPlayerCanJoinLfg(Player* player, uint8, std::set<uint32>&, std::string const&) override
+    bool OnPlayerCanJoinLfg(Player* player, uint8, std::set<uint32>& dungeons, std::string const&) override
     {
         Group* group = player->GetGroup();
         if (!group || !std::ranges::any_of(group->GetMemberSlots(), &Group::MemberSlot::Transient))
             return true;
 
-        ChatHandler(player->GetSession()).SendSysMessage("PlayerBots: remove temporary players before using Dungeon Finder.");
-        return false;
+        for (uint32 dungeonId : dungeons)
+        {
+            lfg::LFGDungeonData const* dungeon = sLFGMgr->GetLFGDungeon(dungeonId);
+            if (dungeon && dungeon->type == lfg::LFG_TYPE_RAID)
+            {
+                ChatHandler(player->GetSession()).SendSysMessage("PlayerBots: bots cannot queue for the Raid Browser.");
+                return false;
+            }
+        }
+
+        if (!group->isLFGGroup() && sLFGMgr->GetState(group->GetGUID()) != lfg::LFG_STATE_PROPOSAL)
+        {
+            ObjectGuid const groupGuid = group->GetGUID();
+            LfgPremade premade;
+            premade.Leader = group->GetLeaderGUID();
+            premade.DungeonDifficulty = group->GetDungeonDifficulty();
+            premade.Loot = group->GetLootMethod();
+            premade.LootThreshold = group->GetLootThreshold();
+            premade.Raid = group->isRaidGroup();
+            for (Group::MemberSlot const& member : group->GetMemberSlots())
+                if (!member.Transient)
+                    premade.PendingPlayers.push_back(member.guid);
+
+            LfgPremades[groupGuid] = std::move(premade);
+            for (auto& [guid, party] : BotsByOwner)
+                if (party.GroupGuid == groupGuid)
+                    party.PremadeGuid = groupGuid;
+        }
+
+        return true;
     }
 };
 
@@ -1004,17 +1226,35 @@ class PlayerBotsGroupEvents final : public GroupScript
 {
 public:
     PlayerBotsGroupEvents() : GroupScript("PlayerBotsGroupEvents",
-        { GROUPHOOK_ON_REMOVE_MEMBER, GROUPHOOK_ON_DISBAND }) { }
+        { GROUPHOOK_ON_ADD_MEMBER, GROUPHOOK_ON_REMOVE_MEMBER, GROUPHOOK_ON_DISBAND }) { }
 
-    void OnRemoveMember(Group* group, ObjectGuid guid, RemoveMethod, ObjectGuid, char const*) override
+    void OnAddMember(Group* group, ObjectGuid guid) override
+    {
+        if (group->isLFGGroup())
+            if (auto party = BotsByOwner.find(guid); party != BotsByOwner.end())
+                TrackDungeonGroup(party->second, *group);
+    }
+
+    void OnRemoveMember(Group* group, ObjectGuid guid, RemoveMethod method, ObjectGuid, char const*) override
     {
         for (auto party = BotsByOwner.begin(); party != BotsByOwner.end(); ++party)
         {
             if (party->second.GroupGuid != group->GetGUID())
                 continue;
 
+            if (party->second.PremadeGuid && !group->isLFGGroup() && method == GROUP_REMOVEMETHOD_DEFAULT &&
+                sLFGMgr->GetState(guid) == lfg::LFG_STATE_DUNGEON)
+                continue;
+
             if (party->first == guid)
             {
+                if (group->isLFGGroup() && party->second.PremadeGuid)
+                {
+                    TrackDungeonGroup(party->second, *group, ObjectAccessor::FindPlayer(guid));
+                    party->second.ReturningFromLfg = true;
+                    return;
+                }
+
                 QueueOwnerLogout(guid);
                 return;
             }
@@ -1028,6 +1268,9 @@ public:
             if (removed == members.end())
                 continue;
 
+            if (party->second.ReturningFromLfg)
+                return;
+
             PendingLogout.push_back(std::move(removed->Session));
             members.erase(removed);
             if (members.empty())
@@ -1039,11 +1282,27 @@ public:
 
     void OnDisband(Group* group) override
     {
-        for (auto party = BotsByOwner.begin(); party != BotsByOwner.end();)
+        for (auto it = BotsByOwner.begin(); it != BotsByOwner.end();)
         {
-            auto current = party++;
-            if (current->second.GroupGuid == group->GetGUID())
-                QueueOwnerLogout(current->first);
+            auto current = it++;
+            PartyBots& party = current->second;
+            if (party.GroupGuid != group->GetGUID())
+                continue;
+
+            if (party.PremadeGuid)
+            {
+                if (group->isLFGGroup())
+                {
+                    TrackDungeonGroup(party, *group, ObjectAccessor::FindPlayer(current->first));
+                    party.ReturningFromLfg = true;
+                    continue;
+                }
+
+                if (sLFGMgr->GetState(current->first) == lfg::LFG_STATE_DUNGEON)
+                    continue;
+            }
+
+            QueueOwnerLogout(current->first);
         }
     }
 };
@@ -1058,10 +1317,13 @@ public:
     {
         LogOutPendingBots();
         TimePoint const now = GameTime::Now();
-        if (BotsByOwner.empty() || now < _nextBotUpdate)
+        if ((BotsByOwner.empty() && LfgPremades.empty()) || now < _nextBotUpdate)
             return;
 
         _nextBotUpdate = now + Milliseconds{250};
+        if (!LfgPremades.empty())
+            RestoreLfgPremades();
+
         // Level changes from map updates are applied here, where all of the owner's bots can be updated safely.
         // Keep GUIDs across actions because level or combat hooks can remove a bot from the group.
         struct BotUpdate
@@ -1073,6 +1335,9 @@ public:
         std::vector<BotUpdate> updates;
         for (auto& [ownerGuid, party] : BotsByOwner)
         {
+            if (party.ReturningFromLfg)
+                continue;
+
             std::optional<uint8> initLevel;
             if (Player const* owner = ObjectAccessor::FindPlayer(ownerGuid))
             {
@@ -1214,6 +1479,12 @@ private:
             return false;
         }
 
+        if (Group* group = player->GetGroup(); group && sLFGMgr->GetState(group->GetGUID()) != lfg::LFG_STATE_NONE)
+        {
+            handler->SendErrorMessage("PlayerBots: leave Dungeon Finder before changing a bot's role.");
+            return false;
+        }
+
         BotTalentBuild const* build = SelectRandomBuild(bot->Build->Class, *role);
         if (!build)
         {
@@ -1238,6 +1509,9 @@ private:
 
         bot->Build = build;
         RenameBot(*player, name);
+        if (Group* group = player->GetGroup())
+            group->SetLfgRoles(botGuid, GetLfgRole(*role));
+
         handler->PSendSysMessage("PlayerBots: {} is now {} ({}).", name, requestedRole, build->Name);
         return true;
     }

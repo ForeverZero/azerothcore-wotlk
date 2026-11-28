@@ -475,6 +475,13 @@ namespace lfg
     {
         ObjectGuid guid = player->GetGUID();
 
+        // Transient party members accompany real players and have no account or persistent progression.
+        if (player->GetSession()->IsTransient())
+        {
+            SetLockedDungeons(guid, {});
+            return;
+        }
+
         uint8 level = player->GetLevel();
         uint8 expansion = player->GetSession()->Expansion();
         LfgDungeonSet const& dungeons = GetDungeonsByRandom(0);
@@ -731,7 +738,8 @@ namespace lfg
                     {
                         if (Player* plrg = itr->GetSource())
                         {
-                            if (!plrg->GetSession()->HasPermission(rbac::RBAC_PERM_JOIN_DUNGEON_FINDER))
+                            if (!plrg->GetSession()->IsTransient() &&
+                                !plrg->GetSession()->HasPermission(rbac::RBAC_PERM_JOIN_DUNGEON_FINDER))
                             {
                                 joinData.result = LFG_JOIN_PARTY_NOT_MEET_REQS;
                             }
@@ -861,6 +869,11 @@ namespace lfg
                     roleCheck.roles[pguid] = 0;
                 }
             }
+            constexpr uint8 combatRoles = PLAYER_ROLE_TANK | PLAYER_ROLE_HEALER | PLAYER_ROLE_DAMAGE;
+            for (Group::MemberSlot const& member : grp->GetMemberSlots())
+                if (member.Transient)
+                    roleCheck.roles[member.guid] = member.roles & combatRoles;
+
             // Update leader role
             UpdateRoleCheck(gguid, guid, roles);
         }
@@ -1863,7 +1876,7 @@ namespace lfg
         {
             if (Player* player = ObjectAccessor::FindPlayer(*it))
             {
-                if (player->GetGroup() != grp) // pussywizard: could not add because group was full
+                if (player->GetGroup() != grp || player->GetSession()->IsTransient())
                     continue;
 
                 // Add the cooldown spell if queued for a random dungeon
@@ -2369,6 +2382,10 @@ namespace lfg
 
             SetState(guid, LFG_STATE_FINISHED_DUNGEON);
 
+            Player* player = ObjectAccessor::FindPlayer(guid);
+            if (player && player->GetSession()->IsTransient())
+                continue;
+
             // Give rewards only if its a random dungeon
             LFGDungeonData const* dungeon = GetLFGDungeon(rDungeonId);
 
@@ -2381,7 +2398,6 @@ namespace lfg
             // Record dungeon cooldown for this player (the actual dungeon completed, not the random entry)
             AddDungeonCooldown(guid, dungeonId);
 
-            Player* player = ObjectAccessor::FindPlayer(guid);
             if (!player || player->FindMap() != currMap) // pussywizard: currMap - multithreading crash if on other map (map id check is not enough, binding system is not reliable)
             {
                 LOG_DEBUG("lfg", "LFGMgr::FinishDungeon: [{}] not found in world", guid.ToString());
@@ -2696,6 +2712,12 @@ namespace lfg
             }
         }
         GroupsStore.erase(it);
+    }
+
+    void LFGMgr::ForgetTransientPlayer(Player const& player)
+    {
+        if (player.GetSession()->IsTransient() && !player.GetGroup())
+            PlayersStore.erase(player.GetGUID());
     }
 
     TeamId LFGMgr::GetTeam(ObjectGuid guid)

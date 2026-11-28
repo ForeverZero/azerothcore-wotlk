@@ -590,6 +590,8 @@ namespace lfg
 
         void SetDungeon(ObjectGuid guid, uint32 dungeon);
         LFGDungeonData const* GetLFGDungeon(uint32 id);
+        // Call after removing a transient session's player from its group during logout.
+        void ForgetTransientPlayer(Player const& player);
 
     private:
         TeamId GetTeam(ObjectGuid guid);
