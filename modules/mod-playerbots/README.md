@@ -23,8 +23,8 @@ the new level and replaces equipped gear with the bot's specialization template.
 are destroyed.
 When a summoner's level changes, the server runs the same initialization on all of their bots in the group.
 
-Equipment templates cover all 31 specialization and role combinations at levels 1, 5, 10, and every five levels
-through 55. A bot uses the highest template level it has reached, including level 55 for higher-level bots.
+Equipment templates cover all 31 specialization and role combinations at level 1 and every five levels from
+5 through 80. A bot uses the highest template level it has reached.
 Templates rank legal items from the world SQL and client DBCs by PvE stats, weapon damage, and armor.
 Slots without suitable equipment are left empty. Bows and crossbows receive arrows, guns receive bullets,
 and thrown weapons replenish their stack or durability according to their item data.

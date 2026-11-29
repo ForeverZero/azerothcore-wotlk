@@ -7,7 +7,7 @@ import re
 import struct
 
 
-LEVELS = (1, *range(5, 56, 5))
+LEVELS = (1, *range(5, 81, 5))
 CLASSES = {
     "WARRIOR": 1, "PALADIN": 2, "HUNTER": 3, "ROGUE": 4, "PRIEST": 5,
     "DEATH_KNIGHT": 6, "SHAMAN": 7, "MAGE": 8, "WARLOCK": 9, "DRUID": 11,
@@ -19,6 +19,7 @@ WEAPON_SKILLS = {0: 44, 1: 172, 2: 45, 3: 46, 4: 54, 5: 160, 6: 229, 7: 43, 8: 5
 SLOT_TYPES = [(1,), (2,), (3,), (4,), (5, 20), (6,), (7,), (8,), (9,), (10,), (11,), (11,),
               (12,), (12,), (16,), (13, 17, 21), (13, 14, 22, 23), (15, 25, 26, 28), (19,)]
 RELIC_CLASS = {7: "PALADIN", 8: "DRUID", 9: "SHAMAN", 10: "DEATH_KNIGHT"}
+TITAN_GRIP_WEAPONS = {1, 5, 8}  # Two-handed axes, maces and swords.
 
 # Relative PvE values for 3.3.5a item stats, tuned for leveling. Weapon damage and armor are scored separately.
 PHYSICAL = {3: 1, 4: 1.8, 7: .35, 16: 1.4, 19: 1.2, 28: 1.1, 31: 1.4, 32: 1.2,
@@ -63,11 +64,16 @@ def obtainable_items(world, spells):
     for spell in spells:
         items.update({spell[107 + offset]: 0 for offset in range(3) if spell[71 + offset] == 24})
     quests = world / "quest_template.sql"
+    quest_ids = {row[1] for source in ("creature", "gameobject") for relation in ("starter", "ender")
+                 for row in rows(world / f"{source}_quest{relation}.sql")}
     level_column = columns(quests).index("minlevel")
     reward_columns = [index for index, name in enumerate(columns(quests))
                       if re.fullmatch(r"reward(item[1-4]|choiceitemid[1-6])", name)]
     for row in rows(quests):
         level = int(row[level_column])
+        # The new tiers must not pull rewards from retired quests, such as the original Naxxramas quests.
+        if level >= 60 and row[0] not in quest_ids:
+            continue
         for index in reward_columns:
             entry = int(row[index])
             if entry:
@@ -218,12 +224,18 @@ def loadout(pool, cls, role, spec, level, skills):
         (cls, spec) == ("SHAMAN", "enh") and level >= 50
     )
     shield = cls in ("WARRIOR", "PALADIN") and role == "Tank"
+    # The Fury build learns Titan's Grip on point 53, first available at level 62.
+    titan_grip = (cls, spec) == ("WARRIOR", "fury") and level >= 62
     prefer_two_hand = (cls, spec) in (("WARRIOR", "arms"), ("PALADIN", "ret"), ("DEATH_KNIGHT", "bld"),
                                      ("DEATH_KNIGHT", "uh"))
     chosen = []
     categories = set()
     for slot, inventory_types in enumerate(SLOT_TYPES):
+        if slot == 16 and titan_grip:
+            inventory_types += (17,)
         choices = [item for item in candidates if item["inventorytype"] in inventory_types
+                   and (not titan_grip or slot not in (15, 16) or item["inventorytype"] != 17
+                        or item["subclass"] in TITAN_GRIP_WEAPONS)
                    and item not in chosen and (not item["itemlimitcategory"] or
                                                item["itemlimitcategory"] not in categories)]
         if slot in (0, 1, 2, 10, 11, 12, 13):
@@ -237,7 +249,7 @@ def loadout(pool, cls, role, spec, level, skills):
                 choices = [i for i in choices if i["inventorytype"] != 17]
             elif prefer_two_hand:
                 choices = [i for i in choices if i["inventorytype"] == 17] or choices
-            elif dual:
+            elif dual and not titan_grip:
                 choices = [i for i in choices if i["inventorytype"] != 17] or choices
             elif weights.get(45):
                 offhand_score = max((score(i, cls, role, spec, weights)[0] for i in candidates
@@ -245,7 +257,7 @@ def loadout(pool, cls, role, spec, level, skills):
                 choices.sort(key=lambda i: score(i, cls, role, spec, weights)[0]
                              + (offhand_score if i["inventorytype"] != 17 else 0), reverse=True)
         elif slot == 16:
-            if not chosen[15] or chosen[15]["inventorytype"] == 17:
+            if not chosen[15] or (chosen[15]["inventorytype"] == 17 and not titan_grip):
                 choices = []
             elif shield:
                 choices = [i for i in choices if i["inventorytype"] == 14]
