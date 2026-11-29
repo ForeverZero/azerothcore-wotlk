@@ -912,7 +912,8 @@ bool StopBotRest(PlayerBot& bot, Player& player)
 bool UpdateBotRest(PlayerBot& bot, Player& player)
 {
     constexpr float restThreshold = 90.0f;
-    bool const usesMana = player.getPowerType() == POWER_MANA && player.GetMaxPower(POWER_MANA) > 0;
+    bool const usesMana = (player.getPowerType() == POWER_MANA || bot.Build->Class == CLASS_DRUID) &&
+                         player.GetMaxPower(POWER_MANA) > 0;
     if (bot.FoodSpell || bot.DrinkSpell)
     {
         bool const eating = bot.FoodSpell && !player.IsFullHealth() && player.HasAura(bot.FoodSpell);
@@ -960,9 +961,13 @@ bool UpdateBotMode(PlayerBot& bot, Player& player, TimePoint now, bool fighting)
 
 void UpdateBotFollowing(PlayerBot& bot, Player& player, Player& owner, TimePoint now)
 {
-    bool const idle = player.IsInMap(&owner) && player.InSamePhase(&owner) && !player.IsInCombat() &&
-                      !owner.IsInCombat() && !player.IsMounted() && !player.GetVehicle() && !player.IsInFlight() &&
-                      !player.HasUnitState(UNIT_STATE_NOT_MOVE) && player.movespline->Finalized() &&
+    bool const canAct = player.IsInMap(&owner) && player.InSamePhase(&owner) && !player.IsMounted() &&
+                        !player.GetVehicle() && !player.IsInFlight() && !player.HasUnitState(UNIT_STATE_NOT_MOVE);
+    bool const druid = bot.Build->Class == CLASS_DRUID;
+    if (druid && canAct && !bot.FoodSpell && !bot.DrinkSpell && UpdateBotMode(bot, player, now, false))
+        return;
+
+    bool const idle = canAct && !player.IsInCombat() && !owner.IsInCombat() && player.movespline->Finalized() &&
                       player.GetExactDist(owner.GetPosition()) <= bot.FollowTriggerDistance;
     if (!idle)
     {
@@ -977,7 +982,7 @@ void UpdateBotFollowing(PlayerBot& bot, Player& player, Player& owner, TimePoint
 
     if (!bot.FoodSpell && !bot.DrinkSpell)
     {
-        if (UpdateBotMode(bot, player, now, false))
+        if (!druid && UpdateBotMode(bot, player, now, false))
             return;
 
         if (now < bot.NextBuffCheck)

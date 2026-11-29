@@ -1122,7 +1122,7 @@ bool MendParty(Player& player, Player& owner, Unit& ally)
     return !active && TryCombatSpell(player, ally, PrayerOfMending);
 }
 
-bool TryPriestGroupHeal(Player& player, Player& owner, uint32 first)
+bool TryGroupHeal(Player& player, Player& owner, uint32 first)
 {
     Group const* group = player.GetGroup();
     SpellInfo const* spell = group ? ReadySpell(player, first) : nullptr;
@@ -1205,7 +1205,7 @@ bool UseDisciplineAction(Player& player, Player& owner, Unit& ally)
     if (health < 76.0f && TryCombatSpell(player, ally, Penance))
         return true;
 
-    if (health >= 55.0f && (MendParty(player, owner, ally) || TryPriestGroupHeal(player, owner, PrayerOfHealing)))
+    if (health >= 55.0f && (MendParty(player, owner, ally) || TryGroupHeal(player, owner, PrayerOfHealing)))
         return true;
 
     return UseBasicPriestHeals(player, owner, ally);
@@ -1224,10 +1224,10 @@ bool UseHolyPriestAction(Player& player, Player& owner, Unit& ally)
         TryCombatSpell(player, ally, BindingHeal))
         return true;
 
-    if (health >= 40.0f && TryPriestGroupHeal(player, owner, CircleOfHealing))
+    if (health >= 40.0f && TryGroupHeal(player, owner, CircleOfHealing))
         return true;
 
-    if (health >= 60.0f && (MendParty(player, owner, ally) || TryPriestGroupHeal(player, owner, PrayerOfHealing)))
+    if (health >= 60.0f && (MendParty(player, owner, ally) || TryGroupHeal(player, owner, PrayerOfHealing)))
         return true;
 
     if (health < 40.0f && ShieldAlly(player, ally))
@@ -1592,6 +1592,236 @@ bool UseSubtletyAction(Player& player, Player& owner, Unit& target)
     return TryCombatSpell(player, target, SinisterStrike);
 }
 
+enum DruidSpell : uint32
+{
+    Growl = 6795,
+    ChallengingRoar = 5209,
+    SurvivalInstincts = 61336,
+    Barkskin = 22812,
+    FrenziedRegeneration = 22842,
+    BearMangle = 33878,
+    Lacerate = 33745,
+    BearSwipe = 779,
+    FeralFaerieFire = 16857,
+    Maul = 6807,
+    Bash = 5211,
+    Rake = 1822,
+    Rip = 1079,
+    SavageRoar = 52610,
+    SavageRoarAura = 62071,
+    FerociousBite = 22568,
+    CatMangle = 33876,
+    Shred = 5221,
+    Claw = 1082,
+    TigersFury = 5217,
+    Berserk = 50334,
+    CatSwipe = 62078,
+    Swiftmend = 18562,
+    Rejuvenation = 774,
+    Regrowth = 8936,
+    NaturesSwiftness = 17116,
+    HealingTouch = 5185,
+    Nourish = 50464,
+    Lifebloom = 33763,
+    WildGrowth = 48438,
+    RemoveCurse = 2782,
+    AbolishPoison = 2893,
+    CurePoison = 8946,
+    Innervate = 29166,
+    LunarEclipse = 48518,
+    SolarEclipse = 48517,
+    NaturesGraceAura = 16886,
+    Moonfire = 8921,
+    InsectSwarm = 5570,
+    Starfall = 48505,
+    Hurricane = 16914,
+    Wrath = 5176,
+    Starfire = 2912,
+};
+
+bool DruidSurvival(Player& player)
+{
+    return player.GetHealthPct() < 45.0f && !player.getAttackers().empty() &&
+           TryCombatSpell(player, player, Barkskin);
+}
+
+bool DruidManaRecovery(Player& player)
+{
+    return player.GetPowerPct(POWER_MANA) < 30.0f && TryCombatSpell(player, player, Innervate);
+}
+
+bool UseBearAction(Player& player, Player& owner, Unit& target)
+{
+    ShapeshiftForm const form = player.GetShapeshiftForm();
+    if (form != FORM_BEAR && form != FORM_DIREBEAR)
+        return ApplyDamageAura(player, target, Moonfire, 45.0f);
+
+    float const health = player.GetHealthPct();
+    uint32 const rage = player.GetPower(POWER_RAGE);
+    if ((health < 25.0f && TryCombatSpell(player, player, SurvivalInstincts)) || DruidSurvival(player) ||
+        (health < 35.0f && rage >= 100 && TryCombatSpell(player, player, FrenziedRegeneration)))
+        return true;
+
+    if (Player const* ally = AllyUnderAttack(player, owner, target))
+    {
+        if (ally->getAttackers().size() >= 2 && player.IsWithinDistInMap(&target, 10.0f) &&
+            ReadySpell(player, ChallengingRoar) && SafeDamageArea(player, owner, player, 10.0f, 2) &&
+            TryCombatSpell(player, player, ChallengingRoar))
+            return true;
+
+        if (TryCombatSpell(player, target, Growl))
+            return true;
+    }
+
+    if (player.IsWithinMeleeRange(&target))
+    {
+        if (CanKick(target) && TryCombatSpell(player, target, Bash))
+            return true;
+
+        if (ReadySpell(player, BearSwipe) && SafeDamageArea(player, owner, player, 8.0f, 2) &&
+            TryCombatSpell(player, player, BearSwipe))
+            return true;
+
+        // Leave rage for active threat abilities and avoid replacing an already queued swing.
+        if (rage >= 450 && !player.GetCurrentSpell(CURRENT_MELEE_SPELL) && TryCombatSpell(player, target, Maul))
+            return true;
+
+        if (TryCombatSpell(player, target, BearMangle))
+            return true;
+
+        Aura const* lacerate = target.GetAuraOfRankedSpell(Lacerate, player.GetGUID());
+        if (target.GetHealthPct() > 25.0f && (!lacerate || lacerate->GetStackAmount() < 5 ||
+            lacerate->GetDuration() < 3000) && TryCombatSpell(player, target, Lacerate))
+            return true;
+    }
+
+    return TryCombatSpell(player, target, FeralFaerieFire);
+}
+
+bool UseCatAction(Player& player, Player& owner, Unit& target)
+{
+    if (player.GetShapeshiftForm() != FORM_CAT)
+        return ApplyDamageAura(player, target, Moonfire, 45.0f);
+
+    if (DruidSurvival(player) ||
+        (player.GetHealthPct() < 25.0f && TryCombatSpell(player, player, SurvivalInstincts)))
+        return true;
+
+    if (!player.IsWithinMeleeRange(&target))
+        return false;
+
+    float const energy = player.GetPowerPct(POWER_ENERGY);
+    bool const berserk = player.HasAura(Berserk);
+    if (!berserk && ((energy <= 35.0f && TryCombatSpell(player, player, TigersFury)) ||
+        (energy >= 60.0f && DurableEnemy(player, target) && TryCombatSpell(player, player, Berserk))))
+        return true;
+
+    uint8 const points = player.GetComboPoints(&target);
+    float const health = target.GetHealthPct();
+    if (points >= 1 && (health > 45.0f || points >= 3) && !player.HasAura(SavageRoarAura) &&
+        TryCombatSpell(player, target, SavageRoar))
+        return true;
+
+    if (points >= 4 && health > 50.0f && ApplyDamageAura(player, target, Rip, 50.0f))
+        return true;
+
+    if ((points >= 4 || (points >= 2 && health < 25.0f)) && TryCombatSpell(player, target, FerociousBite))
+        return true;
+
+    if (SpellInfo const* swipe = ReadySpell(player, CatSwipe))
+    {
+        Unit const& center = swipe->HasAttribute(SPELL_ATTR2_CHAIN_FROM_CASTER) ? player : target;
+        float const radius = swipe->JumpDistance > 0.0f ? swipe->JumpDistance : 10.0f;
+        if (SafeDamageArea(player, owner, center, radius, 3) && TryCombatSpell(player, target, CatSwipe))
+            return true;
+    }
+
+    if (health > 35.0f && !target.GetAuraOfRankedSpell(CatMangle) && !target.GetAuraOfRankedSpell(BearMangle) &&
+        TryCombatSpell(player, target, CatMangle))
+        return true;
+
+    if (ApplyDamageAura(player, target, Rake, 30.0f) ||
+        (!target.isInFront(&player) && TryCombatSpell(player, target, Shred)))
+        return true;
+
+    return TryCombatSpell(player, target, CatMangle) || TryCombatSpell(player, target, Claw);
+}
+
+bool UseRestorationDruidAction(Player& player, Player& owner, Unit& ally)
+{
+    float const health = ally.GetHealthPct();
+    bool const hasRejuvenation = ally.GetAuraOfRankedSpell(Rejuvenation);
+    bool const hasRegrowth = ally.GetAuraOfRankedSpell(Regrowth);
+    Aura const* lifebloom = ally.GetAuraOfRankedSpell(Lifebloom, player.GetGUID());
+    if (health < 45.0f)
+    {
+        if ((hasRejuvenation || hasRegrowth) && TryCombatSpell(player, ally, Swiftmend))
+            return true;
+
+        if (health < 30.0f &&
+            (player.HasAura(NaturesSwiftness) ? TryCombatSpell(player, ally, HealingTouch) :
+                TryCombatSpell(player, player, NaturesSwiftness)))
+            return true;
+
+        if (TryCombatSpell(player, ally, Nourish) || TryCombatSpell(player, ally, Regrowth) ||
+            TryCombatSpell(player, ally, HealingTouch))
+            return true;
+    }
+
+    if (DruidSurvival(player) || DruidManaRecovery(player) ||
+        (health >= 55.0f && TryGroupHeal(player, owner, WildGrowth)))
+        return true;
+
+    if (health < 88.0f && !ally.GetAuraOfRankedSpell(Rejuvenation, player.GetGUID()) &&
+        TryCombatSpell(player, ally, Rejuvenation))
+        return true;
+
+    // A complete stack can expire and bloom while other heals cover the target.
+    if (health < 75.0f && !ally.getAttackers().empty() && (!lifebloom || lifebloom->GetStackAmount() < 3) &&
+        TryCombatSpell(player, ally, Lifebloom))
+        return true;
+
+    if (health < 72.0f && (health < 60.0f || hasRejuvenation || hasRegrowth || lifebloom) &&
+        TryCombatSpell(player, ally, Nourish))
+        return true;
+
+    if (health < 75.0f && ((!ally.GetAuraOfRankedSpell(Regrowth, player.GetGUID()) &&
+        TryCombatSpell(player, ally, Regrowth)) || (health < 60.0f && TryCombatSpell(player, ally, HealingTouch))))
+        return true;
+
+    return health >= 60.0f && (DispelPartyMember(player, owner, ally, RemoveCurse) ||
+           DispelPartyMember(player, owner, ally, player.HasSpell(AbolishPoison) ? AbolishPoison : CurePoison));
+}
+
+bool UseBalanceDruidAction(Player& player, Player& owner, Unit& target)
+{
+    if (DruidSurvival(player) || DruidManaRecovery(player))
+        return true;
+
+    // Stars can strike targets at 30 yards and splash another five yards around them.
+    if (ReadySpell(player, Starfall) && SafeDamageArea(player, owner, player, 35.0f, 2) &&
+        SafeDamageArea(player, owner, player, 30.0f, 2) && TryCombatSpell(player, player, Starfall))
+        return true;
+
+    if (TryGroundDamage(player, owner, target, Hurricane))
+        return true;
+
+    if (player.HasAura(LunarEclipse) && TryCombatSpell(player, target, Starfire))
+        return true;
+
+    if (player.HasAura(SolarEclipse) && TryCombatSpell(player, target, Wrath))
+        return true;
+
+    if (ApplyDamageAura(player, target, Moonfire, 30.0f) || ApplyDamageAura(player, target, InsectSwarm, 40.0f))
+        return true;
+
+    // Between eclipses, use the shorter Starfire cast from Nature's Grace to try for Solar.
+    if (player.HasAura(NaturesGraceAura) && TryCombatSpell(player, target, Starfire))
+        return true;
+
+    return TryCombatSpell(player, target, Wrath) || TryCombatSpell(player, target, Starfire);
+}
+
 struct CombatBehavior
 {
     Unit* (*Select)(Player&, Player&);
@@ -1628,6 +1858,22 @@ CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build)
         CombatBehavior{ SelectDamageTarget, PrepareRoguePoisons, UseCombatRogueAction, PositionRetribution },
         CombatBehavior{ SelectDamageTarget, PrepareStealthRogue, UseSubtletyAction, PositionRetribution }
     };
+    static constexpr CombatBehavior bear
+    {
+        SelectTankTarget, nullptr, UseBearAction, PositionTank
+    };
+    static constexpr CombatBehavior cat
+    {
+        SelectDamageTarget, nullptr, UseCatAction, PositionRetribution
+    };
+    static constexpr CombatBehavior restorationDruid
+    {
+        SelectHealingTarget, nullptr, UseRestorationDruidAction, PositionHealer, CombatStyle::Healing
+    };
+    static constexpr CombatBehavior balanceDruid
+    {
+        SelectDamageTarget, nullptr, UseBalanceDruidAction, PositionCaster, CombatStyle::Ranged
+    };
     static constexpr std::array mage
     {
         CombatBehavior{ SelectDamageTarget, nullptr, UseArcaneAction, PositionCaster, CombatStyle::Ranged },
@@ -1654,6 +1900,17 @@ CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build)
 
     if (build.Class == CLASS_WARLOCK && build.PrimaryTree < warlock.size())
         return warlock[build.PrimaryTree];
+
+    if (build.Class == CLASS_DRUID)
+    {
+        if (build.Role == BotRole::Tank)
+            return bear;
+
+        if (build.Role == BotRole::Healer)
+            return restorationDruid;
+
+        return build.PrimaryTree == 1 ? cat : balanceDruid;
+    }
 
     if (build.Class == CLASS_PALADIN)
     {
@@ -1684,9 +1941,6 @@ uint32 PreferredMode(Player const& player, BotTalentBuild const& build, bool fig
     switch (build.Class)
     {
         case CLASS_DRUID:
-            if (!fighting)
-                return 0;
-
             if (build.Role == BotRole::Tank)
                 return FirstKnownMode(player, { DireBearForm, BearForm });
 
@@ -1875,7 +2129,7 @@ bool UpdateClassMode(Player& player, BotTalentBuild const& build, bool fighting)
     if (spell && (player.HasAura(spell) || player.HasSpellCooldown(spell)))
         return false;
 
-    // Return to caster form for buffing and drinking, or before switching to a different combat form.
+    // Clear an old form when changing builds or when Shadowform is no longer wanted.
     std::span<uint32 const> forms;
     constexpr uint32 priestForms[] = { Shadowform };
     if (build.Class == CLASS_DRUID)

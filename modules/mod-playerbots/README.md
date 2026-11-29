@@ -49,10 +49,11 @@ duplicating active paladin buffs from players.
 When health or mana falls below 90%, idle bots sit and recover with level-appropriate food and drink effects.
 They stand up when recovery is complete, combat starts, or they need to catch up with their summoner.
 
-Bots choose learned class modes for their builds. Druids use cat, bear, moonkin, or tree in combat, and Shadow
-Priests use Shadowform. Both return to caster form to buff and recover. Warriors maintain their specialization's
-stance, tank Death Knights use Frost Presence, and DPS Death Knights use Blood Presence. Hunters prefer
-Dragonhawk, then Hawk, then Monkey.
+Bots choose learned class modes for their builds. Druids maintain cat, bear, moonkin, or tree while following and
+in combat once they learn the corresponding form. Bear and cat druids can also drink to restore mana in form.
+Shadow Priests use Shadowform in combat and return to caster form to buff and recover. Warriors maintain their
+specialization's stance, tank Death Knights use Frost Presence, and DPS Death Knights use Blood Presence.
+Hunters prefer Dragonhawk, then Hawk, then Monkey.
 
 Bots enter Combat state when they find an eligible opponent already fighting them or a teammate within 100 yards.
 The combat engine selects behavior by class, role, and specialization. The default behavior prioritizes the bot's
@@ -95,6 +96,13 @@ Assassination uses Mutilate with two daggers and Envenom on poisoned targets. Co
 and its offensive cooldowns, reserving Blade Flurry and Killing Spree for safe targets. Subtlety uses
 Hemorrhage or Backstab, closes with Shadowstep, and uses Shadow Dance for stealth attacks. Its equipment
 templates prefer a main-hand dagger when available.
+
+Druid tanks use Bear or Dire Bear Form to taunt enemies attacking teammates, build threat with Mangle and
+Lacerate, and use defensive cooldowns at low health. Feral DPS moves to the target's flank in Cat Form, builds
+combo points, and spends them on Savage Roar, Rip, or Ferocious Bite. Restoration druids heal in Tree of Life
+with heal-over-time effects, Swiftmend for urgent damage, and Wild Growth when several allies are injured.
+Balance druids attack from range in Moonkin Form and use Starfire during Lunar Eclipse and Wrath during Solar
+Eclipse. Druids use spells available at their level while leveling into these forms and rotations.
 
 A bot goes offline when it is removed from the group. All bots you created go offline when you log out, leave your
 group, or the group disbands. The characters and their group memberships are held in memory.
