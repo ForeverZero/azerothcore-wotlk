@@ -568,7 +568,7 @@ void VisitHealingParty(Player& player, Player& owner, Visitor const& visit)
                 consider(*member);
 }
 
-Unit* SelectHolyTarget(Player& player, Player& owner)
+Unit* SelectHealingTarget(Player& player, Player& owner)
 {
     bool fighting = player.IsInCombat();
     Unit* best = nullptr;
@@ -602,9 +602,8 @@ Unit* SelectHolyTarget(Player& player, Player& owner)
     return owner.IsAlive() && player.IsWithinDistInMap(&owner, CombatAssistRange) ? &owner : &player;
 }
 
-bool DispelPartyMember(Player& player, Player& owner, Unit& ally)
+bool DispelPartyMember(Player& player, Player& owner, Unit& ally, uint32 ability)
 {
-    uint32 const ability = player.HasSpell(Cleanse) ? Cleanse : Purify;
     SpellInfo const* spell = ReadySpell(player, ability);
     if (!spell)
         return false;
@@ -666,7 +665,7 @@ bool UseHolyAction(Player& player, Player& owner, Unit& ally)
     if (health < 80.0f && !player.HasSpell(FlashOfLight) && TryCombatSpell(player, ally, HolyLight))
         return true;
 
-    if (health >= 65.0f && DispelPartyMember(player, owner, ally))
+    if (health >= 65.0f && DispelPartyMember(player, owner, ally, player.HasSpell(Cleanse) ? Cleanse : Purify))
         return true;
 
     if (health < 75.0f)
@@ -1006,13 +1005,14 @@ bool UseDestructionAction(Player& player, Player& owner, Unit& target)
     return TryCombatSpell(player, target, ShadowBolt);
 }
 
-bool PositionCaster(Player& player, Player const& owner, Unit& enemy, BotCombatState& state, TimePoint now)
+bool PositionRangedCaster(Player& player, Player const& owner, Unit& enemy, BotCombatState& state,
+    TimePoint now, float range)
 {
     if (IsRepositioning(player))
         return true;
 
     MotionMaster* motion = player.GetMotionMaster();
-    if (!player.IsWithinDistInMap(&enemy, 27.0f) || !player.IsWithinLOSInMap(&enemy))
+    if (!player.IsWithinDistInMap(&enemy, range) || !player.IsWithinLOSInMap(&enemy))
     {
         if (player.IsImmobilizedState())
             return false;
@@ -1052,6 +1052,238 @@ bool PositionCaster(Player& player, Player const& owner, Unit& enemy, BotCombatS
 
     player.SetInFront(&enemy);
     return false;
+}
+
+bool PositionCaster(Player& player, Player const& owner, Unit& enemy, BotCombatState& state, TimePoint now)
+{
+    return PositionRangedCaster(player, owner, enemy, state, now, 27.0f);
+}
+
+enum PriestSpell : uint32
+{
+    PowerWordShield = 17,
+    WeakenedSoul = 6788,
+    Penance = 47540,
+    PainSuppression = 33206,
+    GuardianSpirit = 47788,
+    Renew = 139,
+    LesserHeal = 2050,
+    Heal = 2054,
+    GreaterHeal = 2060,
+    FlashHeal = 2061,
+    BindingHeal = 32546,
+    PrayerOfMending = 33076,
+    PrayerOfMendingAura = 41635,
+    PrayerOfHealing = 596,
+    CircleOfHealing = 34861,
+    SurgeOfLight = 33151,
+    DispelMagic = 527,
+    AbolishDisease = 552,
+    CureDisease = 528,
+    InnerFire = 588,
+    Fade = 586,
+    Shadowfiend = 34433,
+    Dispersion = 47585,
+    VampiricEmbrace = 15286,
+    VampiricTouch = 34914,
+    ShadowWordPain = 589,
+    DevouringPlague = 2944,
+    MindBlast = 8092,
+    MindFlay = 15407,
+    ShadowWordDeath = 32379,
+    MindSear = 48045,
+    HolyFire = 14914,
+    Smite = 585,
+};
+
+bool PreparePriest(Player& player)
+{
+    return !player.GetAuraOfRankedSpell(InnerFire) && TryCombatSpell(player, player, InnerFire);
+}
+
+bool ShieldAlly(Player& player, Unit& ally)
+{
+    return !ally.HasAura(WeakenedSoul) && !ally.GetAuraOfRankedSpell(PowerWordShield) &&
+           TryCombatSpell(player, ally, PowerWordShield);
+}
+
+bool MendParty(Player& player, Player& owner, Unit& ally)
+{
+    if (ally.getAttackers().empty() || !ReadySpell(player, PrayerOfMending))
+        return false;
+
+    bool active = false;
+    VisitHealingParty(player, owner, [&](Player const& member)
+    {
+        if (member.GetAuraOfRankedSpell(PrayerOfMendingAura, player.GetGUID()))
+            active = true;
+    });
+    return !active && TryCombatSpell(player, ally, PrayerOfMending);
+}
+
+bool TryPriestGroupHeal(Player& player, Player& owner, uint32 first)
+{
+    Group const* group = player.GetGroup();
+    SpellInfo const* spell = group ? ReadySpell(player, first) : nullptr;
+    if (!spell)
+        return false;
+
+    float const radius = spell->Effects[EFFECT_0].CalcRadius(&player);
+    float const range = spell->GetMaxRange(true, &player);
+    std::vector<Player*> injured;
+    VisitHealingParty(player, owner, [&](Player& member)
+    {
+        if (group->IsMember(member.GetGUID()) && member.GetHealthPct() < 83.0f)
+            injured.push_back(&member);
+    });
+    if (injured.size() < 3)
+        return false;
+
+    Player* best = nullptr;
+    std::size_t bestCount = 2;
+    for (Player* center : injured)
+    {
+        if (center != &player &&
+            (!player.IsWithinDistInMap(center, range) || !player.IsWithinLOSInMap(center)))
+            continue;
+
+        uint8 const subgroup = group->GetMemberGroup(center->GetGUID());
+        auto const count = std::ranges::count_if(injured, [&](Player const* member)
+        {
+            return (first != PrayerOfHealing || group->GetMemberGroup(member->GetGUID()) == subgroup) &&
+                   center->IsWithinDistInMap(member, radius);
+        });
+        if (static_cast<std::size_t>(count) > bestCount)
+        {
+            best = center;
+            bestCount = static_cast<std::size_t>(count);
+        }
+    }
+
+    return best && player.CastSpell(best, spell, false) == SPELL_CAST_OK;
+}
+
+bool UseBasicPriestHeals(Player& player, Player& owner, Unit& ally)
+{
+    float const health = ally.GetHealthPct();
+    if (health < 60.0f && TryCombatSpell(player, ally, GreaterHeal))
+        return true;
+
+    if (health < 88.0f && TryCombatSpell(player, ally, FlashHeal))
+        return true;
+
+    if (health < 82.0f && (TryCombatSpell(player, ally, Heal) || TryCombatSpell(player, ally, LesserHeal)))
+        return true;
+
+    if (health >= 65.0f && (DispelPartyMember(player, owner, ally, DispelMagic) ||
+        DispelPartyMember(player, owner, ally, player.HasSpell(AbolishDisease) ? AbolishDisease : CureDisease)))
+        return true;
+
+    if (health < 95.0f && !ally.getAttackers().empty() && !ally.GetAuraOfRankedSpell(Renew, player.GetGUID()) &&
+        TryCombatSpell(player, ally, Renew))
+        return true;
+
+    if (player.GetPowerPct(POWER_MANA) < 30.0f)
+        if (Unit* enemy = SelectDamageTarget(player, owner))
+            if (!player.GetGuardianPet() && TryCombatSpell(player, *enemy, Shadowfiend))
+                return true;
+
+    return false;
+}
+
+bool UseDisciplineAction(Player& player, Player& owner, Unit& ally)
+{
+    float const health = ally.GetHealthPct();
+    bool const pressured = !ally.getAttackers().empty();
+    if (health < 35.0f && pressured && TryCombatSpell(player, ally, PainSuppression))
+        return true;
+
+    if ((health < 55.0f || (pressured && health >= 75.0f)) && ShieldAlly(player, ally))
+        return true;
+
+    if (health < 76.0f && TryCombatSpell(player, ally, Penance))
+        return true;
+
+    if (health >= 55.0f && (MendParty(player, owner, ally) || TryPriestGroupHeal(player, owner, PrayerOfHealing)))
+        return true;
+
+    return UseBasicPriestHeals(player, owner, ally);
+}
+
+bool UseHolyPriestAction(Player& player, Player& owner, Unit& ally)
+{
+    float const health = ally.GetHealthPct();
+    if (health < 30.0f && !ally.getAttackers().empty() && TryCombatSpell(player, ally, GuardianSpirit))
+        return true;
+
+    if (health < 85.0f && player.HasAura(SurgeOfLight) && TryCombatSpell(player, ally, FlashHeal))
+        return true;
+
+    if (&player != &ally && health < 72.0f && player.GetHealthPct() < 72.0f &&
+        TryCombatSpell(player, ally, BindingHeal))
+        return true;
+
+    if (health >= 40.0f && TryPriestGroupHeal(player, owner, CircleOfHealing))
+        return true;
+
+    if (health >= 60.0f && (MendParty(player, owner, ally) || TryPriestGroupHeal(player, owner, PrayerOfHealing)))
+        return true;
+
+    if (health < 40.0f && ShieldAlly(player, ally))
+        return true;
+
+    return UseBasicPriestHeals(player, owner, ally);
+}
+
+bool UseShadowAction(Player& player, Player& owner, Unit& target)
+{
+    bool const pressured = !player.getAttackers().empty();
+    float const mana = player.GetPowerPct(POWER_MANA);
+    if (player.HasAura(Dispersion))
+        return true;
+
+    if ((mana < 16.0f || (pressured && player.GetHealthPct() < 25.0f)) &&
+        TryCombatSpell(player, player, Dispersion))
+        return true;
+
+    if (pressured && (TryCombatSpell(player, player, Fade) ||
+        (player.GetHealthPct() < 75.0f && ShieldAlly(player, player))))
+        return true;
+
+    if (mana < 40.0f && !player.GetGuardianPet() && TryCombatSpell(player, target, Shadowfiend))
+        return true;
+
+    if (!player.HasAura(VampiricEmbrace) && TryCombatSpell(player, player, VampiricEmbrace))
+        return true;
+
+    if (ReadySpell(player, MindSear) && SafeDamageArea(player, owner, target, 10.0f, 4) &&
+        TryCombatSpell(player, target, MindSear))
+        return true;
+
+    if (ApplyDamageAura(player, target, VampiricTouch, 32.0f) ||
+        ApplyDamageAura(player, target, DevouringPlague, 40.0f) ||
+        ApplyDamageAura(player, target, ShadowWordPain, 25.0f) ||
+        TryCombatSpell(player, target, MindBlast))
+        return true;
+
+    if (target.GetHealthPct() < 20.0f && player.GetHealthPct() > 60.0f &&
+        TryCombatSpell(player, target, ShadowWordDeath))
+        return true;
+
+    return TryCombatSpell(player, target, MindFlay) ||
+           (!player.HasAura(Shadowform) &&
+            (TryCombatSpell(player, target, HolyFire) || TryCombatSpell(player, target, Smite)));
+}
+
+bool PositionShadowPriest(Player& player, Player const& owner, Unit& enemy, BotCombatState& state, TimePoint now)
+{
+    // Mind Flay has a shorter base range than the priest's other damage spells.
+    float range = 27.0f;
+    if (uint32 const rank = HighestKnownRank(player, MindFlay))
+        if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(rank))
+            range = std::clamp(spell->GetMaxRange(false, &player) - 2.0f, 10.0f, range);
+
+    return PositionRangedCaster(player, owner, enemy, state, now, range);
 }
 
 bool DirectCasterPet(Player& player, Unit& target)
@@ -1127,7 +1359,13 @@ CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build)
     };
     static constexpr CombatBehavior holyPaladin
     {
-        SelectHolyTarget, nullptr, UseHolyAction, PositionHealer, CombatStyle::Healing
+        SelectHealingTarget, nullptr, UseHolyAction, PositionHealer, CombatStyle::Healing
+    };
+    static constexpr std::array priest
+    {
+        CombatBehavior{ SelectHealingTarget, PreparePriest, UseDisciplineAction, PositionHealer, CombatStyle::Healing },
+        CombatBehavior{ SelectHealingTarget, PreparePriest, UseHolyPriestAction, PositionHealer, CombatStyle::Healing },
+        CombatBehavior{ SelectDamageTarget, PreparePriest, UseShadowAction, PositionShadowPriest, CombatStyle::Ranged }
     };
     static constexpr std::array mage
     {
@@ -1146,6 +1384,9 @@ CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build)
     };
     if (build.Class == CLASS_MAGE && build.PrimaryTree < mage.size())
         return mage[build.PrimaryTree];
+
+    if (build.Class == CLASS_PRIEST && build.PrimaryTree < priest.size())
+        return priest[build.PrimaryTree];
 
     if (build.Class == CLASS_WARLOCK && build.PrimaryTree < warlock.size())
         return warlock[build.PrimaryTree];
@@ -1433,10 +1674,13 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
     if (!validTarget)
         return;
 
-    if (behavior.Style == CombatStyle::Ranged && now >= state.NextPetCommandCheck)
+    bool const healingPriest = behavior.Style == CombatStyle::Healing && build.Class == CLASS_PRIEST;
+    if (now >= state.NextPetCommandCheck &&
+        (behavior.Style == CombatStyle::Ranged || (healingPriest && player.GetGuardianPet())))
     {
         state.NextPetCommandCheck = now + Seconds{1};
-        if (DirectCasterPet(player, *target))
+        Unit* petTarget = healingPriest ? SelectDamageTarget(player, owner) : target;
+        if (petTarget && DirectCasterPet(player, *petTarget))
             return;
     }
 

@@ -82,6 +82,13 @@ Decimation procs. Destruction warlocks use Immolate, Conflagrate, Chaos Bolt and
 use ranks the bot knows, with Fireball or Shadow Bolt available to low-level casters. Area spells check nearby
 enemies before casting. Summoned pets assist with the bot's selected target and live in memory.
 
+Discipline priests shield threatened allies, use Penance for direct healing, and save Pain Suppression for
+emergencies. Holy priests use Circle of Healing or Prayer of Healing when several allies can benefit, and
+use Binding Heal when both the priest and another ally need a heal. Both healers use learned direct heals,
+dispel magic or disease, and use Prayer of Mending on allies taking hits. Shadow priests keep their damage
+over time active and use Mind Blast and Mind Flay from range. They use Mind Sear on safe packs and recover
+mana with Shadowfiend or Dispersion.
+
 A bot goes offline when it is removed from the group. All bots you created go offline when you log out, leave your
 group, or the group disbands. The characters and their group memberships are held in memory.
 
