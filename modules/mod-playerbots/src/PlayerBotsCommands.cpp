@@ -113,6 +113,7 @@ struct PlayerBot
     std::optional<TimePoint> OutOfRangeSince;
     TimePoint NextBuffCheck{};
     TimePoint NextModeCheck{};
+    TimePoint NextEquipmentCheck{};
     PlayerBots::BotCombatState CombatState;
     uint32 FoodSpell = 0;
     uint32 DrinkSpell = 0;
@@ -791,6 +792,10 @@ bool InitBot(Player& bot, uint8 level, BotTalentBuild const& build)
             if (ItemTemplate const* item = sObjectMgr->GetItemTemplate(entry))
                 EquipBotItem(bot, slot, *item);
 
+    // Template weapons can introduce a new weapon skill after the level change.
+    bot.UpdateSkillsToMaxSkillsForLevel();
+    bot.UpdateAllStats();
+
     if (oldAmmo && oldAmmo != GetBotAmmo(bot, bot.GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED)))
     {
         bot.RemoveAmmo();
@@ -979,6 +984,20 @@ void UpdateBotFollowing(PlayerBot& bot, Player& player, Player& owner, TimePoint
 
     if (player.IsNonMeleeSpellCast(false))
         return;
+
+    if (now >= bot.NextEquipmentCheck)
+    {
+        bot.NextEquipmentCheck = now + Seconds{10};
+        for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+        {
+            Item const* item = player.GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+            if (item && item->IsBroken())
+            {
+                player.DurabilityRepairAll(false, 1.0f, false);
+                break;
+            }
+        }
+    }
 
     if (!bot.FoodSpell && !bot.DrinkSpell)
     {
@@ -1374,12 +1393,19 @@ public:
     {
         LogOutPendingBots();
         TimePoint const now = GameTime::Now();
-        if ((BotsByOwner.empty() && LfgPremades.empty()) || now < _nextBotUpdate)
+        if ((BotsByOwner.empty() && LfgPremades.empty()) || (now < _nextBotUpdate && now < _nextBotMaintenance))
             return;
 
-        _nextBotUpdate = now + Milliseconds{250};
-        if (!LfgPremades.empty())
-            RestoreLfgPremades();
+        if (now >= _nextBotUpdate)
+            _nextBotUpdate = now + Milliseconds{100};
+
+        bool const maintenance = now >= _nextBotMaintenance;
+        if (maintenance)
+        {
+            _nextBotMaintenance = now + Milliseconds{250};
+            if (!LfgPremades.empty())
+                RestoreLfgPremades();
+        }
 
         // Level changes from map updates are applied here, where all of the owner's bots can be updated safely.
         // Keep GUIDs across actions because level or combat hooks can remove a bot from the group.
@@ -1398,12 +1424,15 @@ public:
             Player const* owner = ObjectAccessor::FindPlayer(ownerGuid);
             for (PlayerBot const& bot : party.Members)
             {
+                if (!maintenance && bot.State != BotState::Combat)
+                    continue;
+
                 Player const* player = bot.Session->GetPlayer();
                 if (!player || !player->IsInWorld())
                     continue;
 
                 std::optional<uint8> initLevel;
-                if (owner && player->IsAlive() && player->GetLevel() != owner->GetLevel())
+                if (maintenance && owner && player->IsAlive() && player->GetLevel() != owner->GetLevel())
                     initLevel = owner->GetLevel();
 
                 updates.push_back({ ownerGuid, player->GetGUID(), initLevel });
@@ -1428,7 +1457,9 @@ public:
 
             if (Player* player = ObjectAccessor::FindPlayer(update.BotGuid))
             {
-                RestockBotRanged(*player, *bot->Build);
+                if (maintenance)
+                    RestockBotRanged(*player, *bot->Build);
+
                 bot = FindOwnedBot(update.OwnerGuid, update.BotGuid);
                 if (bot)
                     if (Player* activePlayer = ObjectAccessor::FindPlayer(update.BotGuid))
@@ -1447,6 +1478,7 @@ public:
 
 private:
     TimePoint _nextBotUpdate{};
+    TimePoint _nextBotMaintenance{};
 };
 
 class PlayerBotsCommands final : public CommandScript

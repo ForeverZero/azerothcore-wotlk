@@ -155,6 +155,9 @@ Unit* NearestOpponent(Player const& player, Player const& fighter)
     Unit const* current = player.GetVictim();
     VisitOpponents(player, fighter, [&](Unit& target)
     {
+        if (!player.IsWithinDistInMap(&target, CombatAssistRange))
+            return;
+
         if (!nearest || &target == current ||
             (nearest != current && player.GetExactDistSq(target.GetPosition()) <
                                    player.GetExactDistSq(nearest->GetPosition())))
@@ -166,7 +169,8 @@ Unit* NearestOpponent(Player const& player, Player const& fighter)
 Unit* SelectAssistTarget(Player& player, Player& owner)
 {
     if (player.IsInCombat())
-        return NearestOpponent(player, player);
+        if (Unit* target = NearestOpponent(player, player))
+            return target;
 
     if (player.IsWithinDistInMap(&owner, CombatAssistRange))
         if (Unit* target = NearestOpponent(player, owner))
@@ -310,6 +314,20 @@ bool TryCombatSpell(Player& player, Unit& target, uint32 first)
     return player.CastSpell(&target, spell, false) == SPELL_CAST_OK;
 }
 
+bool MaintainSelfBuff(Player& player, std::initializer_list<uint32> spells)
+{
+    for (uint32 first : spells)
+        if (HighestKnownRank(player, first))
+            return !player.GetAuraOfRankedSpell(first) && TryCombatSpell(player, player, first);
+
+    return false;
+}
+
+bool DurableEnemy(Player const& player, Unit const& target)
+{
+    return target.GetHealth() > player.GetMaxHealth();
+}
+
 bool EnsureSpellReagents(Player& player, SpellInfo const& spell)
 {
     if (player.CanNoReagentCast(&spell))
@@ -433,7 +451,8 @@ bool UseProtectionPaladinAction(Player& player, Player& owner, Unit& target)
                player.IsWithinDistInMap(&target, 30.0f) && player.IsWithinLOSInMap(&target) &&
                SafeDamageArea(player, owner, target, 20.0f, 1) && TryCombatSpell(player, target, AvengersShield);
 
-    if (ReadySpell(player, Consecration) && SafeDamageArea(player, owner, player, 8.0f, 2) &&
+    uint32 const consecrationTargets = DurableEnemy(player, target) && player.GetPowerPct(POWER_MANA) > 50.0f ? 1 : 2;
+    if (ReadySpell(player, Consecration) && SafeDamageArea(player, owner, player, 8.0f, consecrationTargets) &&
         TryCombatSpell(player, player, Consecration))
         return true;
 
@@ -519,10 +538,7 @@ bool UseRetributionAction(Player& player, Player& owner, Unit& target)
     if (PrepareMeleeSeal(player))
         return true;
 
-    // Save the offensive cooldown for targets that are likely to live through several attacks.
-    if (Creature const* creature = target.ToCreature(); melee && creature && creature->isElite() &&
-        target.GetHealthPct() > 60.0f && target.GetMaxHealth() > player.GetMaxHealth() &&
-        TryCombatSpell(player, player, AvengingWrath))
+    if (melee && DurableEnemy(player, target) && TryCombatSpell(player, player, AvengingWrath))
         return true;
 
     uint32 const judgement = player.HasSpell(JudgementOfWisdom) ? JudgementOfWisdom : JudgementOfLight;
@@ -539,7 +555,12 @@ bool UseRetributionAction(Player& player, Player& owner, Unit& target)
         TryCombatSpell(player, player, DivineStorm))
         return true;
 
-    return artOfWar && TryCombatSpell(player, target, Exorcism);
+    if (artOfWar && TryCombatSpell(player, target, Exorcism))
+        return true;
+
+    return melee && player.GetPowerPct(POWER_MANA) > 50.0f && ReadySpell(player, Consecration) &&
+           SafeDamageArea(player, owner, player, 8.0f, DurableEnemy(player, target) ? 1 : 2) &&
+           TryCombatSpell(player, player, Consecration);
 }
 
 bool PositionRetribution(Player& player, Player const&, Unit& target, BotCombatState& state, TimePoint now)
@@ -722,6 +743,12 @@ enum MageSpell : uint32
     ManaShield = 1463,
     IceBarrier = 11426,
     Evocation = 12051,
+    MoltenArmor = 30482,
+    MageArmor = 6117,
+    IceArmor = 7302,
+    FrostArmor = 168,
+    IcyVeins = 12472,
+    PresenceOfMind = 12043,
     ArcaneBlast = 30451,
     ArcaneBlastStacks = 36032,
     ArcaneMissiles = 5143,
@@ -730,6 +757,11 @@ enum MageSpell : uint32
     ArcanePower = 12042,
     HotStreak = 48108,
     Pyroblast = 11366,
+    Scorch = 2948,
+    ImprovedScorch = 11095,
+    ImprovedScorchAura = 22959,
+    WintersChillAura = 12579,
+    ShadowMasteryAura = 17800,
     LivingBomb = 44457,
     Combustion = 11129,
     DeepFreeze = 44572,
@@ -747,6 +779,9 @@ enum WarlockSpell : uint32
     SummonImp = 688,
     SummonFelhunter = 691,
     SummonFelguard = 30146,
+    FelArmor = 28176,
+    DemonArmor = 706,
+    DemonSkin = 687,
     LifeTap = 1454,
     CurseOfAgony = 980,
     Corruption = 172,
@@ -770,14 +805,10 @@ enum WarlockSpell : uint32
     RainOfFire = 5740,
 };
 
-bool DurableEnemy(Player const& player, Unit const& target)
-{
-    return target.GetHealthPct() > 60.0f && target.GetHealth() > player.GetMaxHealth();
-}
-
 bool ApplyDamageAura(Player& player, Unit& target, uint32 spell, float minimumHealth)
 {
-    return target.GetHealthPct() > minimumHealth && !target.GetAuraOfRankedSpell(spell, player.GetGUID()) &&
+    return (target.GetHealthPct() > minimumHealth || DurableEnemy(player, target)) &&
+           !target.GetAuraOfRankedSpell(spell, player.GetGUID()) &&
            TryCombatSpell(player, target, spell);
 }
 
@@ -799,6 +830,11 @@ bool TryGroundDamage(Player& player, Player const& owner, Unit& target, uint32 f
            SPELL_CAST_OK;
 }
 
+bool PrepareMage(Player& player)
+{
+    return MaintainSelfBuff(player, { MoltenArmor, MageArmor, IceArmor, FrostArmor });
+}
+
 bool UseMageDefense(Player& player, Player const& owner, Unit& target)
 {
     if (target.GetVictim() == &player && player.IsWithinDistInMap(&target, 7.0f) &&
@@ -816,8 +852,9 @@ bool UseMageDefense(Player& player, Player const& owner, Unit& target)
             return true;
     }
 
-    return player.GetPowerPct(POWER_MANA) < 25.0f && player.getAttackers().empty() &&
-           target.GetVictim() != &player && TryCombatSpell(player, player, Evocation);
+    return (player.GetPowerPct(POWER_MANA) < 25.0f && player.getAttackers().empty() &&
+            target.GetVictim() != &player && TryCombatSpell(player, player, Evocation)) ||
+           (DurableEnemy(player, target) && PrepareMage(player));
 }
 
 bool UseArcaneAction(Player& player, Player& owner, Unit& target)
@@ -828,14 +865,16 @@ bool UseArcaneAction(Player& player, Player& owner, Unit& target)
     Aura const* stacks = player.GetAura(ArcaneBlastStacks);
     bool const conserveMana = player.GetPowerPct(POWER_MANA) < 40.0f;
     bool const fullStacks = stacks && stacks->GetStackAmount() >= 4;
-    if (!conserveMana && DurableEnemy(player, target) && TryCombatSpell(player, player, ArcanePower))
+    if (!conserveMana && DurableEnemy(player, target) &&
+        (TryCombatSpell(player, player, ArcanePower) || TryCombatSpell(player, player, IcyVeins) ||
+         (player.HasSpell(ArcaneBlast) && !fullStacks && TryCombatSpell(player, player, PresenceOfMind))))
         return true;
 
     if (player.HasAura(MissileBarrage) && (fullStacks || conserveMana || !player.HasSpell(ArcaneBlast)) &&
         TryCombatSpell(player, target, ArcaneMissiles))
         return true;
 
-    if ((fullStacks || conserveMana || !player.HasSpell(ArcaneBlast)) && TryCombatSpell(player, target, ArcaneBarrage))
+    if ((conserveMana || !player.HasSpell(ArcaneBlast)) && TryCombatSpell(player, target, ArcaneBarrage))
         return true;
 
     if ((!conserveMana || !stacks) && TryCombatSpell(player, target, ArcaneBlast))
@@ -855,12 +894,18 @@ bool UseFireAction(Player& player, Player& owner, Unit& target)
     if (player.HasAura(HotStreak) && TryCombatSpell(player, target, Pyroblast))
         return true;
 
-    if (DurableEnemy(player, target) && TryCombatSpell(player, player, Combustion))
+    if (DurableEnemy(player, target) &&
+        (TryCombatSpell(player, player, Combustion) || TryCombatSpell(player, player, IcyVeins)))
         return true;
 
-    if (target.GetHealthPct() > 55.0f && ReadySpell(player, LivingBomb) &&
+    if ((target.GetHealthPct() > 55.0f || DurableEnemy(player, target)) && ReadySpell(player, LivingBomb) &&
         !target.GetAuraOfRankedSpell(LivingBomb, player.GetGUID()) &&
         SafeDamageArea(player, owner, target, 10.0f, 1) && TryCombatSpell(player, target, LivingBomb))
+        return true;
+
+    if (DurableEnemy(player, target) && HighestKnownRank(player, ImprovedScorch) &&
+        !target.HasAura(ImprovedScorchAura) && !target.HasAura(WintersChillAura) && !target.HasAura(ShadowMasteryAura) &&
+        TryCombatSpell(player, target, Scorch))
         return true;
 
     if (target.GetHealthPct() < 12.0f && TryCombatSpell(player, target, FireBlast))
@@ -875,6 +920,9 @@ bool UseFrostAction(Player& player, Player& owner, Unit& target)
         return true;
 
     if (!player.GetGuardianPet() && TryCombatSpell(player, player, SummonWaterElemental))
+        return true;
+
+    if (DurableEnemy(player, target) && TryCombatSpell(player, player, IcyVeins))
         return true;
 
     bool const frozen = target.isFrozen() || player.HasAura(FingersOfFrost) || player.HasAura(FingersOfFrostCharges);
@@ -892,8 +940,16 @@ bool UseFrostAction(Player& player, Player& owner, Unit& target)
            TryCombatSpell(player, target, Frostbolt) || TryCombatSpell(player, target, Fireball);
 }
 
+bool PrepareWarlockArmor(Player& player)
+{
+    return MaintainSelfBuff(player, { FelArmor, DemonArmor, DemonSkin });
+}
+
 bool PrepareDemon(Player& player, std::initializer_list<uint32> spells)
 {
+    if (PrepareWarlockArmor(player))
+        return true;
+
     Pet* pet = player.GetPet();
     if (pet && !pet->IsAlive())
     {
@@ -931,8 +987,9 @@ bool UseWarlockResources(Player& player, Unit& target)
         return true;
 
     float const minimumHealth = player.getAttackers().empty() ? 55.0f : 75.0f;
-    return player.GetPowerPct(POWER_MANA) < 35.0f && player.GetHealthPct() > minimumHealth &&
-           TryCombatSpell(player, player, LifeTap);
+    return (player.GetPowerPct(POWER_MANA) < 35.0f && player.GetHealthPct() > minimumHealth &&
+            TryCombatSpell(player, player, LifeTap)) ||
+           (DurableEnemy(player, target) && PrepareWarlockArmor(player));
 }
 
 bool UseAfflictionAction(Player& player, Player&, Unit& target)
@@ -943,7 +1000,12 @@ bool UseAfflictionAction(Player& player, Player&, Unit& target)
     if (CanResummonDemon(player, player.GetPet()) && PrepareAffliction(player))
         return true;
 
-    if (ApplyDamageAura(player, target, Haunt, 20.0f) || ApplyDamageAura(player, target, Corruption, 25.0f) ||
+    Aura const* haunt = target.GetAuraOfRankedSpell(Haunt, player.GetGUID());
+    if ((DurableEnemy(player, target) || target.GetHealthPct() > 20.0f) &&
+        (!haunt || haunt->GetDuration() <= 1500) && TryCombatSpell(player, target, Haunt))
+        return true;
+
+    if (ApplyDamageAura(player, target, Corruption, 25.0f) ||
         ApplyDamageAura(player, target, UnstableAffliction, 30.0f) ||
         ApplyDamageAura(player, target, CurseOfAgony, 45.0f))
         return true;
@@ -967,7 +1029,8 @@ bool UseDemonologyAction(Player& player, Player& owner, Unit& target)
         return true;
 
     if (player.HasAura(Metamorphosis) && ReadySpell(player, ImmolationAura) &&
-        SafeDamageArea(player, owner, player, 8.0f, 2) && TryCombatSpell(player, player, ImmolationAura))
+        SafeDamageArea(player, owner, player, 8.0f, DurableEnemy(player, target) ? 1 : 2) &&
+        TryCombatSpell(player, player, ImmolationAura))
         return true;
 
     if (pet && pet->IsAlive() && pet->GetVictim() == &target && TryCombatSpell(player, *pet, DemonicEmpowerment))
@@ -1092,6 +1155,8 @@ enum PriestSpell : uint32
     MindBlast = 8092,
     MindFlay = 15407,
     ShadowWordDeath = 32379,
+    ShadowWeaving = 15257,
+    ShadowWeavingAura = 15258,
     MindSear = 48045,
     HolyFire = 14914,
     Smite = 585,
@@ -1262,9 +1327,15 @@ bool UseShadowAction(Player& player, Player& owner, Unit& target)
         return true;
 
     if (ApplyDamageAura(player, target, VampiricTouch, 32.0f) ||
-        ApplyDamageAura(player, target, DevouringPlague, 40.0f) ||
-        ApplyDamageAura(player, target, ShadowWordPain, 25.0f) ||
-        TryCombatSpell(player, target, MindBlast))
+        ApplyDamageAura(player, target, DevouringPlague, 40.0f))
+        return true;
+
+    Aura const* weaving = player.GetAura(ShadowWeavingAura);
+    if ((!DurableEnemy(player, target) || !HighestKnownRank(player, ShadowWeaving) ||
+         (weaving && weaving->GetStackAmount() >= 5)) && ApplyDamageAura(player, target, ShadowWordPain, 25.0f))
+        return true;
+
+    if (TryCombatSpell(player, target, MindBlast))
         return true;
 
     if (target.GetHealthPct() < 20.0f && player.GetHealthPct() > 60.0f &&
@@ -1349,6 +1420,7 @@ enum RogueSpell : uint32
     Mutilate = 1329,
     Hemorrhage = 16511,
     SliceAndDice = 5171,
+    CutToTheChase = 51664,
     Eviscerate = 2098,
     Rupture = 1943,
     Envenom = 32645,
@@ -1488,16 +1560,26 @@ bool SpendRogueComboPoints(Player& player, Unit& target, bool assassination)
 {
     uint8 const points = player.GetComboPoints(&target);
     bool const longFight = DurableEnemy(player, target);
-    if (points >= 2 && target.GetHealthPct() > 30.0f && !player.GetAuraOfRankedSpell(SliceAndDice) &&
-        TryCombatSpell(player, player, SliceAndDice))
+    Aura const* slice = player.GetAuraOfRankedSpell(SliceAndDice);
+    bool const refreshesSlice = assassination && HighestKnownRank(player, CutToTheChase);
+    if ((longFight || target.GetHealthPct() > 30.0f) &&
+        ((!slice && points >= (longFight ? 1 : 2)) ||
+         (slice && slice->GetDuration() <= 2500 && !refreshesSlice && points >= 3)) &&
+        TryCombatSpell(player, target, SliceAndDice))
         return true;
 
     if (points < 4 && (points < 2 || target.GetHealthPct() > 20.0f))
         return false;
 
-    if (assassination && target.GetAuraOfRankedSpell(DeadlyPoison, player.GetGUID()) &&
-        TryCombatSpell(player, target, Envenom))
-        return true;
+    if (assassination)
+    {
+        if (longFight && player.HasSpell(HungerForBlood) && !player.HasAura(HungerForBloodAura) &&
+            !target.HasAuraWithMechanic(1ULL << MECHANIC_BLEED) && ApplyDamageAura(player, target, Rupture, 45.0f))
+            return true;
+
+        if (target.GetAuraOfRankedSpell(DeadlyPoison, player.GetGUID()) && TryCombatSpell(player, target, Envenom))
+            return true;
+    }
 
     if (points >= 4 && longFight && ApplyDamageAura(player, target, Rupture, 45.0f))
         return true;
@@ -1544,11 +1626,11 @@ bool UseCombatRogueAction(Player& player, Player& owner, Unit& target)
         TryCombatSpell(player, *tank, TricksOfTheTrade))
         return true;
 
-    if (ReadySpell(player, BladeFlurry) && SafeDamageArea(player, owner, player, NOMINAL_MELEE_RANGE, 2) &&
+    bool const durable = DurableEnemy(player, target);
+    if (ReadySpell(player, BladeFlurry) && SafeDamageArea(player, owner, player, NOMINAL_MELEE_RANGE, durable ? 1 : 2) &&
         TryCombatSpell(player, player, BladeFlurry))
         return true;
 
-    bool const durable = DurableEnemy(player, target);
     if (durable && player.GetPowerPct(POWER_ENERGY) < 45.0f &&
         TryCombatSpell(player, player, AdrenalineRush))
         return true;
@@ -1718,14 +1800,20 @@ bool UseCatAction(Player& player, Player& owner, Unit& target)
 
     uint8 const points = player.GetComboPoints(&target);
     float const health = target.GetHealthPct();
-    if (points >= 1 && (health > 45.0f || points >= 3) && !player.HasAura(SavageRoarAura) &&
+    bool const durable = DurableEnemy(player, target);
+    Aura const* roar = player.GetAura(SavageRoar);
+    if (points >= 1 && (durable || health > 45.0f || points >= 3) &&
+        (!player.HasAura(SavageRoarAura) || (roar && roar->GetDuration() <= 2000 && points >= 4)) &&
         TryCombatSpell(player, target, SavageRoar))
         return true;
 
-    if (points >= 4 && health > 50.0f && ApplyDamageAura(player, target, Rip, 50.0f))
+    if (points >= (durable ? 5 : 4) && ApplyDamageAura(player, target, Rip, 50.0f))
         return true;
 
-    if ((points >= 4 || (points >= 2 && health < 25.0f)) && TryCombatSpell(player, target, FerociousBite))
+    Aura const* rip = target.GetAuraOfRankedSpell(Rip, player.GetGUID());
+    bool const canBite = durable ? points >= 5 && (!player.HasSpell(Rip) || (rip && rip->GetDuration() > 6000)) :
+                                  points >= 4 || (points >= 2 && health < 25.0f);
+    if (canBite && TryCombatSpell(player, target, FerociousBite))
         return true;
 
     if (SpellInfo const* swipe = ReadySpell(player, CatSwipe))
@@ -1799,17 +1887,21 @@ bool UseBalanceDruidAction(Player& player, Player& owner, Unit& target)
         return true;
 
     // Stars can strike targets at 30 yards and splash another five yards around them.
-    if (ReadySpell(player, Starfall) && SafeDamageArea(player, owner, player, 35.0f, 2) &&
-        SafeDamageArea(player, owner, player, 30.0f, 2) && TryCombatSpell(player, player, Starfall))
+    bool const durable = DurableEnemy(player, target);
+    uint32 const starfallTargets = durable ? 1 : 2;
+    if (ReadySpell(player, Starfall) && SafeDamageArea(player, owner, player, 35.0f, starfallTargets) &&
+        SafeDamageArea(player, owner, player, 30.0f, starfallTargets) && TryCombatSpell(player, player, Starfall))
         return true;
 
     if (TryGroundDamage(player, owner, target, Hurricane))
         return true;
 
-    if (player.HasAura(LunarEclipse) && TryCombatSpell(player, target, Starfire))
+    if (player.HasAura(LunarEclipse) &&
+        ((durable && ApplyDamageAura(player, target, Moonfire, 30.0f)) || TryCombatSpell(player, target, Starfire)))
         return true;
 
-    if (player.HasAura(SolarEclipse) && TryCombatSpell(player, target, Wrath))
+    if (player.HasAura(SolarEclipse) &&
+        ((durable && ApplyDamageAura(player, target, InsectSwarm, 40.0f)) || TryCombatSpell(player, target, Wrath)))
         return true;
 
     if (ApplyDamageAura(player, target, Moonfire, 30.0f) || ApplyDamageAura(player, target, InsectSwarm, 40.0f))
@@ -1876,9 +1968,9 @@ CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build)
     };
     static constexpr std::array mage
     {
-        CombatBehavior{ SelectDamageTarget, nullptr, UseArcaneAction, PositionCaster, CombatStyle::Ranged },
-        CombatBehavior{ SelectDamageTarget, nullptr, UseFireAction, PositionCaster, CombatStyle::Ranged },
-        CombatBehavior{ SelectDamageTarget, nullptr, UseFrostAction, PositionCaster, CombatStyle::Ranged }
+        CombatBehavior{ SelectDamageTarget, PrepareMage, UseArcaneAction, PositionCaster, CombatStyle::Ranged },
+        CombatBehavior{ SelectDamageTarget, PrepareMage, UseFireAction, PositionCaster, CombatStyle::Ranged },
+        CombatBehavior{ SelectDamageTarget, PrepareMage, UseFrostAction, PositionCaster, CombatStyle::Ranged }
     };
     static constexpr std::array warlock
     {

@@ -34,6 +34,8 @@ TANK = {**PHYSICAL, 3: .9, 4: .85, 7: 2.2, 12: 2, 13: 1.6, 14: 1.5, 15: 1.15,
         38: .4, 44: .25, 48: 1}
 BEAR = {**TANK, 3: 1.9, 12: .65, 14: 0, 15: 0, 48: 0}
 CASTER_TREES = {"bal", "ele", "shad", "arc", "fire", "frst", "aff", "demo", "dest"}
+# Level 80 spell hit rating for 17% against a level 83 target, before talents and raid debuffs.
+BOSS_SPELL_HIT_RATING = 446
 SQL_FIELD = re.compile(r"'(?:[^'\\]|\\.)*'|[^,]+")
 
 
@@ -190,8 +192,14 @@ def damage_per_second(item):
     return total * 500 / max(1, item["delay"])
 
 
-def score(item, cls, role, spec, weights):
+def spell_hit_rating(item):
+    return item["stats"][18] + item["stats"][31]
+
+
+def score(item, cls, role, spec, weights, spell_hit_budget=None):
     value = sum(weights.get(stat, 0) * amount for stat, amount in item["stats"].items())
+    if spell_hit_budget is not None:
+        value -= weights[31] * max(0, spell_hit_rating(item) - spell_hit_budget)
     value += item["armor"] * (.085 if role == "Tank" else .014)
     value += item["block"] * (.65 if role == "Tank" else .07)
     if item["class"] == 2:
@@ -214,8 +222,13 @@ def score(item, cls, role, spec, weights):
 
 def loadout(pool, cls, role, spec, level, skills):
     weights = weights_for(cls, role, spec)
+    spell_hit_budget = BOSS_SPELL_HIT_RATING if level == 80 and role == "Dps" and weights.get(18) else None
+
+    def rank(item):
+        return score(item, cls, role, spec, weights, spell_hit_budget)
+
     candidates = sorted((item for item in pool if eligible(item, cls, level, skills)),
-                        key=lambda item: score(item, cls, role, spec, weights), reverse=True)
+                        key=rank, reverse=True)
     dual = (
         cls == "ROGUE" and level >= 10 or
         (cls, spec) in (("WARRIOR", "fury"), ("HUNTER", "bm"), ("HUNTER", "mm"), ("HUNTER", "surv"))
@@ -238,8 +251,10 @@ def loadout(pool, cls, role, spec, level, skills):
                         or item["subclass"] in TITAN_GRIP_WEAPONS)
                    and item not in chosen and (not item["itemlimitcategory"] or
                                                item["itemlimitcategory"] not in categories)]
+        if spell_hit_budget is not None:
+            choices.sort(key=rank, reverse=True)
         if slot in (0, 1, 2, 10, 11, 12, 13):
-            choices = [item for item in choices if score(item, cls, role, spec, weights)[0] > 0]
+            choices = [item for item in choices if rank(item)[0] > 0]
         elif slot in (3, 18):
             choices = sorted(choices, key=lambda item: (item["itemlevel"], item["entry"]))
         if slot == 15:
@@ -254,9 +269,9 @@ def loadout(pool, cls, role, spec, level, skills):
             elif dual and not titan_grip:
                 choices = [i for i in choices if i["inventorytype"] != 17] or choices
             elif weights.get(45):
-                offhand_score = max((score(i, cls, role, spec, weights)[0] for i in candidates
+                offhand_score = max((rank(i)[0] for i in candidates
                                      if i["inventorytype"] in (14, 23)), default=0)
-                choices.sort(key=lambda i: score(i, cls, role, spec, weights)[0]
+                choices.sort(key=lambda i: rank(i)[0]
                              + (offhand_score if i["inventorytype"] != 17 else 0), reverse=True)
         elif slot == 16:
             if not chosen[15] or (chosen[15]["inventorytype"] == 17 and not titan_grip):
@@ -278,6 +293,8 @@ def loadout(pool, cls, role, spec, level, skills):
         chosen.append(item)
         if item and item["itemlimitcategory"]:
             categories.add(item["itemlimitcategory"])
+        if item and spell_hit_budget is not None:
+            spell_hit_budget = max(0, spell_hit_budget - spell_hit_rating(item))
     return chosen
 
 
