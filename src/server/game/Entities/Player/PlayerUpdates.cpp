@@ -143,6 +143,13 @@ void Player::Update(uint32 p_time)
             UpdateMeleeAttacks();
         }
 
+        // Food and drink auras use the player regeneration tick.
+        if (IsAlive())
+        {
+            m_regenTimer += p_time;
+            RegenerateAll();
+        }
+
         if (m_deathState == DeathState::JustDied)
             KillPlayer();
 
