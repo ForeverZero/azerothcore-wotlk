@@ -756,6 +756,10 @@ bool Player::Create(ObjectGuid::LowType guidlow, CharacterCreateInfo* createInfo
     }
     // all item positions resolved
 
+    // Transient characters enter the world directly and never reach LoadFromDB.
+    if (GetSession()->IsTransient())
+        SetCanModifyStats(true);
+
     // ensure player starts with full health
     UpdateAllStats();
     SetFullHealth();

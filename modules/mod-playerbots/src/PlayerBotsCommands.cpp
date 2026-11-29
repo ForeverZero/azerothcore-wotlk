@@ -122,7 +122,6 @@ struct PartyBots
     ObjectGuid GroupGuid;
     ObjectGuid PremadeGuid;
     bool ReturningFromLfg = false;
-    uint8 OwnerLevel = 0;
     std::vector<PlayerBot> Members;
 };
 
@@ -431,9 +430,6 @@ bool AddBot(ChatHandler& handler, ClassName const* requestedClass, BotRole role)
 
     PartyBots& party = BotsByOwner[ownerGuid];
     party.GroupGuid = group->GetGUID();
-    if (party.Members.empty())
-        party.OwnerLevel = ownerLevel;
-
     party.Members.emplace_back(std::move(session), *build);
     group->BroadcastGroupUpdate();
     handler.PSendSysMessage("PlayerBots: {} ({} {}) joined your group.", name, build->Name, className->English);
@@ -758,6 +754,10 @@ void RestockBotRanged(Player& bot, BotTalentBuild const& build)
 
 bool InitBot(Player& bot, uint8 level, BotTalentBuild const& build)
 {
+    // Equipping while dead skips item modifiers, and passive talent spells may fail to apply.
+    if (!bot.IsAlive())
+        return false;
+
     PlayerBots::EquipmentItems const* gear = FindBotEquipment(build, level);
     if (!gear)
         return false;
@@ -1435,22 +1435,24 @@ public:
             std::optional<uint8> InitLevel;
         };
         std::vector<BotUpdate> updates;
-        for (auto& [ownerGuid, party] : BotsByOwner)
+        for (auto const& [ownerGuid, party] : BotsByOwner)
         {
             if (party.ReturningFromLfg)
                 continue;
 
-            std::optional<uint8> initLevel;
-            if (Player const* owner = ObjectAccessor::FindPlayer(ownerGuid))
-            {
-                uint8 const currentLevel = owner->GetLevel();
-                if (std::exchange(party.OwnerLevel, currentLevel) != currentLevel)
-                    initLevel = currentLevel;
-            }
-
+            Player const* owner = ObjectAccessor::FindPlayer(ownerGuid);
             for (PlayerBot const& bot : party.Members)
-                if (Player const* player = bot.Session->GetPlayer(); player && player->IsInWorld())
-                    updates.push_back({ ownerGuid, player->GetGUID(), initLevel });
+            {
+                Player const* player = bot.Session->GetPlayer();
+                if (!player || !player->IsInWorld())
+                    continue;
+
+                std::optional<uint8> initLevel;
+                if (owner && player->IsAlive() && player->GetLevel() != owner->GetLevel())
+                    initLevel = owner->GetLevel();
+
+                updates.push_back({ ownerGuid, player->GetGUID(), initLevel });
+            }
         }
 
         for (BotUpdate const& update : updates)
