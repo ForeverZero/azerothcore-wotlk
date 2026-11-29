@@ -892,6 +892,7 @@ void LeaveBotCombat(PlayerBot& bot, Player& player)
     bot.NextModeCheck = {};
     bot.CombatState = {};
     StopBotMovement(player);
+    PlayerBots::StopCombatPet(player);
     player.AttackStop();
 }
 

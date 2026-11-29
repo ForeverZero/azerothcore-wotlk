@@ -1,7 +1,9 @@
 #include "PlayerBotSupport.h"
 #include "CellImpl.h"
+#include "CharmInfo.h"
 #include "CombatManager.h"
 #include "Creature.h"
+#include "CreatureAI.h"
 #include "GridNotifiersImpl.h"
 #include "Group.h"
 #include "GroupReference.h"
@@ -10,12 +12,14 @@
 #include "MotionMaster.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
+#include "Pet.h"
 #include "Player.h"
 #include "PlayerBotTalents.h"
 #include "SharedDefines.h"
 #include "SpellAuras.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
+#include "TemporarySummon.h"
 #include "WorldSession.h"
 #include <algorithm>
 #include <array>
@@ -80,7 +84,7 @@ constexpr uint32 FoodItems[] = { 35953, 33454, 27854, 8952, 4599, 3771, 3770, 22
 constexpr uint32 DrinkItems[] = { 33445, 33444, 27860, 28399, 8766, 1645, 1708, 1205, 1179, 159 };
 constexpr float BuffRange = 40.0f;
 constexpr float CombatAssistRange = 100.0f;
-constexpr uint32 TankPositionPoint = 1;
+constexpr uint32 CombatPositionPoint = 1;
 
 enum ClassModeSpell : uint32
 {
@@ -305,6 +309,25 @@ bool TryCombatSpell(Player& player, Unit& target, uint32 first)
     return player.CastSpell(&target, spell, false) == SPELL_CAST_OK;
 }
 
+bool EnsureSpellReagents(Player& player, SpellInfo const& spell)
+{
+    if (player.CanNoReagentCast(&spell))
+        return true;
+
+    for (std::size_t i = 0; i < spell.Reagent.size(); ++i)
+    {
+        if (spell.Reagent[i] <= 0)
+            continue;
+
+        uint32 const item = uint32(spell.Reagent[i]);
+        uint32 const count = player.GetItemCount(item);
+        if (count < spell.ReagentCount[i] && !player.AddItem(item, spell.ReagentCount[i] - count))
+            return false;
+    }
+
+    return true;
+}
+
 bool PrepareMeleeSeal(Player& player)
 {
     // The faction-specific seals replace Righteousness when learned.
@@ -436,7 +459,7 @@ bool MoveAroundEnemy(Player& player, Unit& enemy, float frontAngle, BotCombatSta
         player.GetExactDist(destination) < 1.0f)
         return false;
 
-    player.GetMotionMaster()->MovePoint(TankPositionPoint, destination, FORCED_MOVEMENT_NONE, 0.0f, true, false);
+    player.GetMotionMaster()->MovePoint(CombatPositionPoint, destination, FORCED_MOVEMENT_NONE, 0.0f, true, false);
     return true;
 }
 
@@ -467,7 +490,7 @@ Player* FindPartyTank(Player const& player)
     return nullptr;
 }
 
-Unit* SelectRetributionTarget(Player& player, Player& owner)
+Unit* SelectDamageTarget(Player& player, Player& owner)
 {
     if (Player const* tank = FindPartyTank(player))
         if (Unit* target = tank->GetVictim(); target && player.IsWithinDistInMap(target, CombatAssistRange) &&
@@ -690,13 +713,405 @@ bool PositionHealer(Player& player, Player const&, Unit& ally, BotCombatState& s
     return true;
 }
 
+enum MageSpell : uint32
+{
+    Fireball = 133,
+    Frostbolt = 116,
+    FireBlast = 2136,
+    FrostNova = 122,
+    ManaShield = 1463,
+    IceBarrier = 11426,
+    Evocation = 12051,
+    ArcaneBlast = 30451,
+    ArcaneBlastStacks = 36032,
+    ArcaneMissiles = 5143,
+    MissileBarrage = 44401,
+    ArcaneBarrage = 44425,
+    ArcanePower = 12042,
+    HotStreak = 48108,
+    Pyroblast = 11366,
+    LivingBomb = 44457,
+    Combustion = 11129,
+    DeepFreeze = 44572,
+    FingersOfFrost = 44544,
+    FingersOfFrostCharges = 74396,
+    BrainFreeze = 57761,
+    FrostfireBolt = 44614,
+    IceLance = 30455,
+    SummonWaterElemental = 31687,
+    Blizzard = 10,
+};
+
+enum WarlockSpell : uint32
+{
+    SummonImp = 688,
+    SummonFelhunter = 691,
+    SummonFelguard = 30146,
+    LifeTap = 1454,
+    CurseOfAgony = 980,
+    Corruption = 172,
+    UnstableAffliction = 30108,
+    Haunt = 48181,
+    DrainSoul = 1120,
+    DrainLife = 689,
+    ShadowBolt = 686,
+    Immolate = 348,
+    ImmolationAura = 50589,
+    DemonicEmpowerment = 47193,
+    SoulFire = 6353,
+    DecimationRank1 = 63165,
+    DecimationRank2 = 63167,
+    MoltenCoreRank1 = 47383,
+    MoltenCoreRank2 = 71162,
+    MoltenCoreRank3 = 71165,
+    Incinerate = 29722,
+    Conflagrate = 17962,
+    ChaosBolt = 50796,
+    RainOfFire = 5740,
+};
+
+bool DurableEnemy(Player const& player, Unit const& target)
+{
+    return target.GetHealthPct() > 60.0f && target.GetHealth() > player.GetMaxHealth();
+}
+
+bool ApplyDamageAura(Player& player, Unit& target, uint32 spell, float minimumHealth)
+{
+    return target.GetHealthPct() > minimumHealth && !target.GetAuraOfRankedSpell(spell, player.GetGUID()) &&
+           TryCombatSpell(player, target, spell);
+}
+
+bool TryGroundDamage(Player& player, Player const& owner, Unit& target, uint32 first)
+{
+    SpellInfo const* spell = ReadySpell(player, first);
+    if (!spell || target.isMoving() || !player.IsWithinDistInMap(&target, spell->GetMaxRange(false, &player)) ||
+        !player.IsWithinLOSInMap(&target))
+        return false;
+
+    float radius = 0.0f;
+    for (SpellEffectInfo const& effect : spell->Effects)
+        radius = std::max(radius, effect.CalcRadius(&player));
+
+    if (radius <= 0.0f || !SafeDamageArea(player, owner, target, radius, 3))
+        return false;
+
+    return player.CastSpell(target.GetPositionX(), target.GetPositionY(), target.GetPositionZ(), spell->Id, false) ==
+           SPELL_CAST_OK;
+}
+
+bool UseMageDefense(Player& player, Player const& owner, Unit& target)
+{
+    if (target.GetVictim() == &player && player.IsWithinDistInMap(&target, 7.0f) &&
+        ReadySpell(player, FrostNova) && SafeDamageArea(player, owner, player, 10.0f, 1) &&
+        TryCombatSpell(player, player, FrostNova))
+        return true;
+
+    if (player.GetHealthPct() < 65.0f && !player.getAttackers().empty())
+    {
+        if (!player.GetAuraOfRankedSpell(IceBarrier) && TryCombatSpell(player, player, IceBarrier))
+            return true;
+
+        if (!player.HasSpell(IceBarrier) && player.GetPowerPct(POWER_MANA) > 35.0f &&
+            !player.GetAuraOfRankedSpell(ManaShield) && TryCombatSpell(player, player, ManaShield))
+            return true;
+    }
+
+    return player.GetPowerPct(POWER_MANA) < 25.0f && player.getAttackers().empty() &&
+           target.GetVictim() != &player && TryCombatSpell(player, player, Evocation);
+}
+
+bool UseArcaneAction(Player& player, Player& owner, Unit& target)
+{
+    if (UseMageDefense(player, owner, target))
+        return true;
+
+    Aura const* stacks = player.GetAura(ArcaneBlastStacks);
+    bool const conserveMana = player.GetPowerPct(POWER_MANA) < 40.0f;
+    bool const fullStacks = stacks && stacks->GetStackAmount() >= 4;
+    if (!conserveMana && DurableEnemy(player, target) && TryCombatSpell(player, player, ArcanePower))
+        return true;
+
+    if (player.HasAura(MissileBarrage) && (fullStacks || conserveMana || !player.HasSpell(ArcaneBlast)) &&
+        TryCombatSpell(player, target, ArcaneMissiles))
+        return true;
+
+    if ((fullStacks || conserveMana || !player.HasSpell(ArcaneBlast)) && TryCombatSpell(player, target, ArcaneBarrage))
+        return true;
+
+    if ((!conserveMana || !stacks) && TryCombatSpell(player, target, ArcaneBlast))
+        return true;
+
+    if (TryCombatSpell(player, target, ArcaneMissiles) || TryCombatSpell(player, target, Fireball))
+        return true;
+
+    return TryCombatSpell(player, target, Frostbolt);
+}
+
+bool UseFireAction(Player& player, Player& owner, Unit& target)
+{
+    if (UseMageDefense(player, owner, target))
+        return true;
+
+    if (player.HasAura(HotStreak) && TryCombatSpell(player, target, Pyroblast))
+        return true;
+
+    if (DurableEnemy(player, target) && TryCombatSpell(player, player, Combustion))
+        return true;
+
+    if (target.GetHealthPct() > 55.0f && ReadySpell(player, LivingBomb) &&
+        !target.GetAuraOfRankedSpell(LivingBomb, player.GetGUID()) &&
+        SafeDamageArea(player, owner, target, 10.0f, 1) && TryCombatSpell(player, target, LivingBomb))
+        return true;
+
+    if (target.GetHealthPct() < 12.0f && TryCombatSpell(player, target, FireBlast))
+        return true;
+
+    return TryCombatSpell(player, target, Fireball) || TryCombatSpell(player, target, FireBlast);
+}
+
+bool UseFrostAction(Player& player, Player& owner, Unit& target)
+{
+    if (UseMageDefense(player, owner, target))
+        return true;
+
+    if (!player.GetGuardianPet() && TryCombatSpell(player, player, SummonWaterElemental))
+        return true;
+
+    bool const frozen = target.isFrozen() || player.HasAura(FingersOfFrost) || player.HasAura(FingersOfFrostCharges);
+    if (frozen && TryCombatSpell(player, target, DeepFreeze))
+        return true;
+
+    if (player.HasAura(BrainFreeze) &&
+        (TryCombatSpell(player, target, FrostfireBolt) || TryCombatSpell(player, target, Fireball)))
+        return true;
+
+    if (frozen && TryCombatSpell(player, target, IceLance))
+        return true;
+
+    return TryGroundDamage(player, owner, target, Blizzard) ||
+           TryCombatSpell(player, target, Frostbolt) || TryCombatSpell(player, target, Fireball);
+}
+
+bool PrepareDemon(Player& player, std::initializer_list<uint32> spells)
+{
+    Pet* pet = player.GetPet();
+    if (pet && !pet->IsAlive())
+    {
+        player.RemovePet(pet, PET_SAVE_AS_DELETED);
+        return true;
+    }
+
+    for (uint32 id : spells)
+    {
+        if (!player.HasSpell(id))
+            continue;
+
+        SpellInfo const* spell = ReadySpell(player, id);
+        if (!spell || (pet && (player.IsInCombat() || pet->GetEntry() == uint32(spell->Effects[EFFECT_0].MiscValue))))
+            return false;
+
+        return EnsureSpellReagents(player, *spell) && player.CastSpell(&player, spell, false) == SPELL_CAST_OK;
+    }
+
+    return false;
+}
+
+bool PrepareAffliction(Player& player) { return PrepareDemon(player, { SummonFelhunter, SummonImp }); }
+bool PrepareDemonology(Player& player) { return PrepareDemon(player, { SummonFelguard, SummonFelhunter, SummonImp }); }
+bool PrepareDestruction(Player& player) { return PrepareDemon(player, { SummonImp }); }
+
+bool CanResummonDemon(Player const& player, Pet const* pet)
+{
+    return (!pet || !pet->IsAlive()) && player.getAttackers().empty();
+}
+
+bool UseWarlockResources(Player& player, Unit& target)
+{
+    if (player.GetHealthPct() < 45.0f && target.GetVictim() != &player && TryCombatSpell(player, target, DrainLife))
+        return true;
+
+    float const minimumHealth = player.getAttackers().empty() ? 55.0f : 75.0f;
+    return player.GetPowerPct(POWER_MANA) < 35.0f && player.GetHealthPct() > minimumHealth &&
+           TryCombatSpell(player, player, LifeTap);
+}
+
+bool UseAfflictionAction(Player& player, Player&, Unit& target)
+{
+    if (UseWarlockResources(player, target))
+        return true;
+
+    if (CanResummonDemon(player, player.GetPet()) && PrepareAffliction(player))
+        return true;
+
+    if (ApplyDamageAura(player, target, Haunt, 20.0f) || ApplyDamageAura(player, target, Corruption, 25.0f) ||
+        ApplyDamageAura(player, target, UnstableAffliction, 30.0f) ||
+        ApplyDamageAura(player, target, CurseOfAgony, 45.0f))
+        return true;
+
+    if (target.GetHealthPct() <= 25.0f && TryCombatSpell(player, target, DrainSoul))
+        return true;
+
+    return TryCombatSpell(player, target, ShadowBolt);
+}
+
+bool UseDemonologyAction(Player& player, Player& owner, Unit& target)
+{
+    if (UseWarlockResources(player, target))
+        return true;
+
+    Pet* pet = player.GetPet();
+    if (CanResummonDemon(player, pet) && PrepareDemonology(player))
+        return true;
+
+    if (DurableEnemy(player, target) && TryCombatSpell(player, player, Metamorphosis))
+        return true;
+
+    if (player.HasAura(Metamorphosis) && ReadySpell(player, ImmolationAura) &&
+        SafeDamageArea(player, owner, player, 8.0f, 2) && TryCombatSpell(player, player, ImmolationAura))
+        return true;
+
+    if (pet && pet->IsAlive() && pet->GetVictim() == &target && TryCombatSpell(player, *pet, DemonicEmpowerment))
+        return true;
+
+    if (ApplyDamageAura(player, target, Corruption, 25.0f) || ApplyDamageAura(player, target, Immolate, 35.0f) ||
+        ApplyDamageAura(player, target, CurseOfAgony, 55.0f))
+        return true;
+
+    if ((player.HasAura(DecimationRank1) || player.HasAura(DecimationRank2)) &&
+        TryCombatSpell(player, target, SoulFire))
+        return true;
+
+    if ((player.HasAura(MoltenCoreRank1) || player.HasAura(MoltenCoreRank2) || player.HasAura(MoltenCoreRank3)) &&
+        TryCombatSpell(player, target, Incinerate))
+        return true;
+
+    return TryCombatSpell(player, target, ShadowBolt);
+}
+
+bool UseDestructionAction(Player& player, Player& owner, Unit& target)
+{
+    if (UseWarlockResources(player, target))
+        return true;
+
+    if (CanResummonDemon(player, player.GetPet()) && PrepareDestruction(player))
+        return true;
+
+    if (target.GetAuraOfRankedSpell(Immolate, player.GetGUID()) && TryCombatSpell(player, target, Conflagrate))
+        return true;
+
+    if (TryGroundDamage(player, owner, target, RainOfFire) || ApplyDamageAura(player, target, Immolate, 30.0f) ||
+        TryCombatSpell(player, target, ChaosBolt) || TryCombatSpell(player, target, Incinerate))
+        return true;
+
+    return TryCombatSpell(player, target, ShadowBolt);
+}
+
+bool PositionCaster(Player& player, Player const& owner, Unit& enemy, BotCombatState& state, TimePoint now)
+{
+    if (IsRepositioning(player))
+        return true;
+
+    MotionMaster* motion = player.GetMotionMaster();
+    if (!player.IsWithinDistInMap(&enemy, 27.0f) || !player.IsWithinLOSInMap(&enemy))
+    {
+        if (player.IsImmobilizedState())
+            return false;
+
+        if (state.FollowTarget != enemy.GetGUID() || motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) !=
+            FOLLOW_MOTION_TYPE || now >= state.NextPositionCheck)
+        {
+            state.FollowTarget = enemy.GetGUID();
+            state.NextPositionCheck = now + Seconds{2};
+            motion->MoveFollow(&enemy, 2.0f, float(M_PI), MOTION_SLOT_ACTIVE, false);
+        }
+
+        return true;
+    }
+
+    if (motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == FOLLOW_MOTION_TYPE)
+    {
+        motion->MovementExpiredOnSlot(MOTION_SLOT_ACTIVE);
+        player.StopMoving();
+    }
+
+    state.FollowTarget.Clear();
+    if (enemy.GetVictim() == &player && player.IsWithinMeleeRange(&enemy) && !player.IsImmobilizedState() &&
+        now >= state.NextPositionCheck)
+    {
+        state.NextPositionCheck = now + Seconds{4};
+        Position destination = player.GetPosition();
+        float const away = player.GetAbsoluteAngle(&enemy) + float(M_PI) - player.GetOrientation();
+        player.MovePositionToFirstCollision(destination, 8.0f, away);
+        if (player.GetExactDist(destination) >= 4.0f && owner.GetExactDist(destination) <= 40.0f &&
+            enemy.GetExactDist(destination) > enemy.GetExactDist(player.GetPosition()))
+        {
+            motion->MovePoint(CombatPositionPoint, destination, FORCED_MOVEMENT_NONE, 0.0f, true, false);
+            return true;
+        }
+    }
+
+    player.SetInFront(&enemy);
+    return false;
+}
+
+bool DirectCasterPet(Player& player, Unit& target)
+{
+    Guardian* pet = player.GetGuardianPet();
+    if (!pet || !pet->IsAlive() || !pet->IsAIEnabled)
+        return false;
+
+    if (!pet->CanCreatureAttack(&target))
+    {
+        Unit const* victim = pet->GetVictim();
+        if (!victim || CanAttack(player, *victim))
+            return false;
+
+        StopCombatPet(player);
+        return true;
+    }
+
+    pet->SetReactState(REACT_PASSIVE);
+    if (pet->GetVictim() == &target)
+        return false;
+
+    if (Pet* demon = pet->ToPet())
+    {
+        // Felguard cleave and taunt would bypass the party's target and crowd-control rules.
+        for (uint32 first : { 30213u, 33698u })
+            for (uint32 spell = first; spell; spell = sSpellMgr->GetNextSpellInChain(spell))
+                if (demon->HasSpell(spell))
+                    demon->ToggleAutocast(sSpellMgr->GetSpellInfo(spell), false);
+    }
+
+    if (CharmInfo* charm = pet->GetCharmInfo())
+    {
+        charm->SetIsCommandAttack(true);
+        charm->SetIsAtStay(false);
+        charm->SetIsFollowing(false);
+        charm->SetIsCommandFollow(false);
+        charm->SetIsReturning(false);
+    }
+
+    pet->ClearUnitState(UNIT_STATE_FOLLOW);
+    pet->AttackStop();
+    pet->AI()->AttackStart(&target);
+    return true;
+}
+
+enum class CombatStyle
+{
+    Melee,
+    Healing,
+    Ranged
+};
+
 struct CombatBehavior
 {
     Unit* (*Select)(Player&, Player&);
     bool (*Prepare)(Player&);
     bool (*Act)(Player&, Player&, Unit&);
     bool (*Position)(Player&, Player const&, Unit&, BotCombatState&, TimePoint);
-    bool FriendlyTarget = false;
+    CombatStyle Style = CombatStyle::Melee;
 };
 
 CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build)
@@ -708,12 +1123,33 @@ CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build)
     };
     static constexpr CombatBehavior retributionPaladin
     {
-        SelectRetributionTarget, PrepareMeleeSeal, UseRetributionAction, PositionRetribution
+        SelectDamageTarget, PrepareMeleeSeal, UseRetributionAction, PositionRetribution
     };
     static constexpr CombatBehavior holyPaladin
     {
-        SelectHolyTarget, nullptr, UseHolyAction, PositionHealer, true
+        SelectHolyTarget, nullptr, UseHolyAction, PositionHealer, CombatStyle::Healing
     };
+    static constexpr std::array mage
+    {
+        CombatBehavior{ SelectDamageTarget, nullptr, UseArcaneAction, PositionCaster, CombatStyle::Ranged },
+        CombatBehavior{ SelectDamageTarget, nullptr, UseFireAction, PositionCaster, CombatStyle::Ranged },
+        CombatBehavior{ SelectDamageTarget, nullptr, UseFrostAction, PositionCaster, CombatStyle::Ranged }
+    };
+    static constexpr std::array warlock
+    {
+        CombatBehavior{ SelectDamageTarget, PrepareAffliction, UseAfflictionAction,
+            PositionCaster, CombatStyle::Ranged },
+        CombatBehavior{ SelectDamageTarget, PrepareDemonology, UseDemonologyAction,
+            PositionCaster, CombatStyle::Ranged },
+        CombatBehavior{ SelectDamageTarget, PrepareDestruction, UseDestructionAction,
+            PositionCaster, CombatStyle::Ranged }
+    };
+    if (build.Class == CLASS_MAGE && build.PrimaryTree < mage.size())
+        return mage[build.PrimaryTree];
+
+    if (build.Class == CLASS_WARLOCK && build.PrimaryTree < warlock.size())
+        return warlock[build.PrimaryTree];
+
     if (build.Class == CLASS_PALADIN)
     {
         if (build.Role == BotRole::Tank && build.Abbreviation == "prot")
@@ -770,8 +1206,6 @@ uint32 PreferredMode(Player const& player, BotTalentBuild const& build, bool fig
             return FirstKnownMode(player, { AspectOfTheDragonhawk, AspectOfTheHawk, AspectOfTheMonkey });
         case CLASS_PRIEST:
             return fighting && build.PrimaryTree == 2 ? FirstKnownMode(player, { Shadowform }) : 0;
-        case CLASS_WARLOCK:
-            return fighting && build.PrimaryTree == 1 ? FirstKnownMode(player, { Metamorphosis }) : 0;
         default:
             return 0;
     }
@@ -787,21 +1221,7 @@ bool HasBuff(Player const& target, Buff const& buff, ObjectGuid caster = ObjectG
 
 bool CastBuff(Player& caster, Player& target, SpellInfo const& spell)
 {
-    if (!caster.CanNoReagentCast(&spell))
-    {
-        for (std::size_t i = 0; i < spell.Reagent.size(); ++i)
-        {
-            if (spell.Reagent[i] <= 0)
-                continue;
-
-            uint32 const item = uint32(spell.Reagent[i]);
-            uint32 const count = caster.GetItemCount(item);
-            if (count < spell.ReagentCount[i] && !caster.AddItem(item, spell.ReagentCount[i] - count))
-                return false;
-        }
-    }
-
-    return caster.CastSpell(&target, &spell, false) == SPELL_CAST_OK;
+    return EnsureSpellReagents(caster, spell) && caster.CastSpell(&target, &spell, false) == SPELL_CAST_OK;
 }
 
 bool TryBuff(Player& caster, std::vector<Player*> const& party, Buff const& buff)
@@ -984,21 +1404,47 @@ ObjectGuid SelectCombatTarget(Player& player, Player& owner, BotTalentBuild cons
     return ObjectGuid::Empty;
 }
 
+void StopCombatPet(Player& player)
+{
+    Guardian* pet = player.GetGuardianPet();
+    if (!pet || !pet->IsAlive() || !pet->GetVictim())
+        return;
+
+    pet->SetReactState(REACT_PASSIVE);
+    if (CharmInfo* charm = pet->GetCharmInfo())
+    {
+        charm->SetIsCommandAttack(false);
+        charm->SetCommandState(COMMAND_FOLLOW);
+    }
+
+    pet->AttackStop();
+}
+
 void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, ObjectGuid targetGuid,
     BotCombatState& state, TimePoint now)
 {
     Unit* target = ObjectAccessor::GetUnit(player, targetGuid);
-    if (!target || player.IsCrowdControlled() || player.IsNonMeleeSpellCast(false))
+    if (!target || player.IsCrowdControlled())
         return;
 
     CombatBehavior const& behavior = GetCombatBehavior(build);
-    bool const validTarget = behavior.FriendlyTarget ? target->IsAlive() && player.IsValidAssistTarget(target) :
-                                                      CanAttack(player, *target);
+    bool const validTarget = behavior.Style == CombatStyle::Healing
+        ? target->IsAlive() && player.IsValidAssistTarget(target) : CanAttack(player, *target);
     if (!validTarget)
         return;
 
+    if (behavior.Style == CombatStyle::Ranged && now >= state.NextPetCommandCheck)
+    {
+        state.NextPetCommandCheck = now + Seconds{1};
+        if (DirectCasterPet(player, *target))
+            return;
+    }
+
+    if (player.IsNonMeleeSpellCast(false))
+        return;
+
     bool const sameTarget = player.GetVictim() == target;
-    if (player.GetVictim() && (behavior.FriendlyTarget || !sameTarget))
+    if (player.GetVictim() && (behavior.Style != CombatStyle::Melee || !sameTarget))
     {
         state.NextPositionCheck = {};
         MotionMaster* motion = player.GetMotionMaster();
@@ -1010,7 +1456,7 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
         return;
     }
 
-    if (behavior.FriendlyTarget)
+    if (behavior.Style != CombatStyle::Melee)
     {
         if ((!behavior.Position || !behavior.Position(player, owner, *target, state, now)) && behavior.Act)
             behavior.Act(player, owner, *target);

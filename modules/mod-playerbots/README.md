@@ -52,7 +52,7 @@ They stand up when recovery is complete, combat starts, or they need to catch up
 Bots choose learned class modes for their builds. Druids use cat, bear, moonkin, or tree in combat, and Shadow
 Priests use Shadowform. Both return to caster form to buff and recover. Warriors maintain their specialization's
 stance, tank Death Knights use Frost Presence, and DPS Death Knights use Blood Presence. Hunters prefer
-Dragonhawk, then Hawk, then Monkey. Demonology Warlocks use Metamorphosis in combat when it is ready.
+Dragonhawk, then Hawk, then Monkey.
 
 Bots enter Combat state when they find an eligible opponent already fighting them or a teammate within 100 yards.
 The combat engine selects behavior by class, role, and specialization. The default behavior prioritizes the bot's
@@ -72,6 +72,15 @@ Holy paladins prioritize injured or threatened party members. They move into hea
 then stop to cast. They use Holy Light before faster heals are learned, dispel harmful effects, and maintain
 Beacon of Light and Sacred Shield on the tank when healing pressure allows. They use Divine Plea only while
 the party is stable and cancel it when urgent healing is needed.
+
+Mages and warlocks favor the tank's target and cast from range. They move for line of sight and try to step
+back when an enemy reaches them. Arcane mages manage Arcane Blast stacks and Missile Barrage. Fire mages use
+Living Bomb and Hot Streak, while frost mages use frozen-target procs and a water elemental.
+Affliction warlocks maintain their damage-over-time effects and use Drain Soul in the execute phase.
+Demonology warlocks prefer a felguard and use Metamorphosis on durable targets, along with Molten Core and
+Decimation procs. Destruction warlocks use Immolate, Conflagrate, Chaos Bolt and Incinerate. The spell routines
+use ranks the bot knows, with Fireball or Shadow Bolt available to low-level casters. Area spells check nearby
+enemies before casting. Summoned pets assist with the bot's selected target and live in memory.
 
 A bot goes offline when it is removed from the group. All bots you created go offline when you log out, leave your
 group, or the group disbands. The characters and their group memberships are held in memory.

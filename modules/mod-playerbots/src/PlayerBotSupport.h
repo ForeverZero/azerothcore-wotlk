@@ -14,6 +14,7 @@ struct BotTalentBuild;
 struct BotCombatState
 {
     TimePoint NextPositionCheck{};
+    TimePoint NextPetCommandCheck{};
     ObjectGuid FollowTarget;
 };
 
@@ -22,6 +23,7 @@ uint32 GetRefreshmentSpell(Player const& player, bool drink);
 bool UpdateClassMode(Player& player, BotTalentBuild const& build, bool fighting);
 bool PrepareForCombat(Player& player, BotTalentBuild const& build);
 ObjectGuid SelectCombatTarget(Player& player, Player& owner, BotTalentBuild const& build);
+void StopCombatPet(Player& player);
 void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, ObjectGuid target,
     BotCombatState& state, TimePoint now);
 }

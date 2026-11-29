@@ -215,6 +215,9 @@ std::pair<PetStable::PetInfo const*, PetSaveMode> Pet::GetLoadPetInfo(PetStable 
 
 bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool current, uint32 healthPct /*= 0*/, bool fullMana /*= false*/)
 {
+    if (owner->GetSession()->IsTransient())
+        return false;
+
     m_loading = true;
 
     PetStable* petStable = ASSERT_NOTNULL(owner->GetPetStable());
@@ -507,7 +510,7 @@ void Pet::SavePetToDB(PetSaveMode mode)
 
     // save only fully controlled creature
     Player* owner = GetOwner()->ToPlayer();
-    if (!owner || !GetEntry() || !isControlled())
+    if (!owner || owner->GetSession()->IsTransient() || !GetEntry() || !isControlled())
         return;
 
     // Spells and auras are not loaded yet and saving them would wipe the stored ones,
