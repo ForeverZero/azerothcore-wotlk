@@ -42,6 +42,13 @@ offset while following and rolls a new trigger distance when it settles.
 They teleport to their owner after a map change or after more than 200 yards of separation for 30 seconds.
 Cross-map transfers respect instance entry checks and do not enter battlegrounds or arenas.
 
+While idle near their summoner, bots use their learned buffs on nearby party members. They prefer group spells
+and use single-target versions when needed. Paladin bots coordinate one aura and one blessing each and avoid
+duplicating active paladin buffs from players.
+
+When health or mana falls below 90%, idle bots sit and recover with level-appropriate food and drink effects.
+They stand up when recovery is complete, combat starts, or they need to catch up with their summoner.
+
 Bots enter Combat state when they find an eligible opponent already fighting them or a teammate within 100 yards.
 They prioritize their own opponents and keep the current opponent while it remains eligible. When assisting,
 they check their summoner first. They chase into melee range and auto-attack, then resume following once they have

@@ -36,6 +36,7 @@
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "PlayerBotEquipment.h"
+#include "PlayerBotSupport.h"
 #include "PlayerBotTalents.h"
 #include "PlayerScript.h"
 #include "QueryPackets.h"
@@ -111,6 +112,9 @@ struct PlayerBot
     BotState State = BotState::Follow;
     float FollowTriggerDistance = frand(MinFollowTriggerDistance, MaxFollowTriggerDistance);
     std::optional<TimePoint> OutOfRangeSince;
+    TimePoint NextBuffCheck{};
+    uint32 FoodSpell = 0;
+    uint32 DrinkSpell = 0;
 };
 
 struct PartyBots
@@ -951,13 +955,106 @@ void LeaveBotCombat(PlayerBot& bot, Player& player)
     player.AttackStop();
 }
 
+bool StopBotRest(PlayerBot& bot, Player& player)
+{
+    if (!bot.FoodSpell && !bot.DrinkSpell)
+        return false;
+
+    bot.FoodSpell = 0;
+    bot.DrinkSpell = 0;
+    if (player.IsAlive() && player.IsSitState())
+        player.SetStandState(UNIT_STAND_STATE_STAND);
+
+    return true;
+}
+
+bool UpdateBotRest(PlayerBot& bot, Player& player)
+{
+    constexpr float restThreshold = 90.0f;
+    bool const usesMana = player.getPowerType() == POWER_MANA && player.GetMaxPower(POWER_MANA) > 0;
+    if (bot.FoodSpell || bot.DrinkSpell)
+    {
+        bool const eating = bot.FoodSpell && !player.IsFullHealth() && player.HasAura(bot.FoodSpell);
+        bool const drinking = bot.DrinkSpell && usesMana && player.GetPowerPct(POWER_MANA) < 100.0f &&
+                              player.HasAura(bot.DrinkSpell);
+        if (!eating && !drinking)
+            return StopBotRest(bot, player);
+    }
+
+    if (!bot.FoodSpell && player.GetHealthPct() < restThreshold)
+    {
+        if (uint32 const food = PlayerBots::GetRefreshmentSpell(player, false))
+        {
+            bot.FoodSpell = food;
+            StopBotMovement(player);
+            player.SetStandState(UNIT_STAND_STATE_SIT);
+            player.CastSpell(&player, food, true);
+            return true;
+        }
+    }
+
+    if (!bot.DrinkSpell && usesMana && player.GetPowerPct(POWER_MANA) < restThreshold)
+    {
+        if (uint32 const drink = PlayerBots::GetRefreshmentSpell(player, true))
+        {
+            bot.DrinkSpell = drink;
+            StopBotMovement(player);
+            player.SetStandState(UNIT_STAND_STATE_SIT);
+            player.CastSpell(&player, drink, true);
+            return true;
+        }
+    }
+
+    return bot.FoodSpell || bot.DrinkSpell;
+}
+
+void UpdateBotFollowing(PlayerBot& bot, Player& player, Player& owner, TimePoint now)
+{
+    bool const idle = player.IsInMap(&owner) && player.InSamePhase(&owner) && !player.IsInCombat() &&
+                      !owner.IsInCombat() && !player.IsMounted() && !player.GetVehicle() && !player.IsInFlight() &&
+                      !player.HasUnitState(UNIT_STATE_NOT_MOVE) && player.movespline->Finalized() &&
+                      player.GetExactDist(owner.GetPosition()) <= bot.FollowTriggerDistance;
+    if (!idle)
+    {
+        if (!StopBotRest(bot, player))
+            UpdateFollow(bot, player, owner, now);
+
+        return;
+    }
+
+    if (player.IsNonMeleeSpellCast(false))
+        return;
+
+    if (!bot.FoodSpell && !bot.DrinkSpell)
+    {
+        if (now < bot.NextBuffCheck)
+        {
+            UpdateFollow(bot, player, owner, now);
+            return;
+        }
+
+        bot.NextBuffCheck = now + Milliseconds{1500};
+        if (PlayerBots::BuffNearbyParty(player))
+            return;
+    }
+
+    if (!UpdateBotRest(bot, player))
+        UpdateFollow(bot, player, owner, now);
+}
+
 void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now)
 {
     if (owner && owner->IsBeingTeleportedFar())
+    {
+        StopBotRest(bot, player);
         return;
+    }
 
     if (owner && owner->GetGroup() && player.GetGroup() == owner->GetGroup() && player.GetMap() != owner->GetMap())
     {
+        if (StopBotRest(bot, player))
+            return;
+
         LeaveBotCombat(bot, player);
         UpdateFollow(bot, player, *owner, now);
         return;
@@ -965,7 +1062,9 @@ void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now
 
     if (!owner || !player.IsAlive())
     {
-        LeaveBotCombat(bot, player);
+        if (!StopBotRest(bot, player))
+            LeaveBotCombat(bot, player);
+
         return;
     }
 
@@ -978,10 +1077,13 @@ void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now
         if (bot.State == BotState::Combat)
             LeaveBotCombat(bot, player);
         else
-            UpdateFollow(bot, player, *owner, now);
+            UpdateBotFollowing(bot, player, *owner, now);
 
         return;
     }
+
+    if (StopBotRest(bot, player))
+        return;
 
     bot.State = BotState::Combat;
     bot.OutOfRangeSince.reset();
