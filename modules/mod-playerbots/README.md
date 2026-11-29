@@ -49,6 +49,11 @@ duplicating active paladin buffs from players.
 When health or mana falls below 90%, idle bots sit and recover with level-appropriate food and drink effects.
 They stand up when recovery is complete, combat starts, or they need to catch up with their summoner.
 
+Bots choose learned class modes for their builds. Druids use cat, bear, moonkin, or tree in combat, and Shadow
+Priests use Shadowform. Both return to caster form to buff and recover. Warriors maintain their specialization's
+stance, tank Death Knights use Frost Presence, and DPS Death Knights use Blood Presence. Hunters prefer
+Dragonhawk, then Hawk, then Monkey. Demonology Warlocks use Metamorphosis in combat when it is ready.
+
 Bots enter Combat state when they find an eligible opponent already fighting them or a teammate within 100 yards.
 They prioritize their own opponents and keep the current opponent while it remains eligible. When assisting,
 they check their summoner first. They chase into melee range and auto-attack, then resume following once they have

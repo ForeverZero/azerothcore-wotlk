@@ -7,8 +7,11 @@ class Player;
 
 namespace PlayerBots
 {
+struct BotTalentBuild;
+
 bool BuffNearbyParty(Player& caster);
 uint32 GetRefreshmentSpell(Player const& player, bool drink);
+bool UpdateClassMode(Player& player, BotTalentBuild const& build, bool fighting);
 }
 
 #endif

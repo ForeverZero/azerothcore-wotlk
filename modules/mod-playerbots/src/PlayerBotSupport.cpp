@@ -4,6 +4,7 @@
 #include "ItemTemplate.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "PlayerBotTalents.h"
 #include "SharedDefines.h"
 #include "SpellAuras.h"
 #include "SpellInfo.h"
@@ -11,6 +12,7 @@
 #include "WorldSession.h"
 #include <algorithm>
 #include <array>
+#include <initializer_list>
 #include <span>
 #include <tuple>
 #include <vector>
@@ -70,6 +72,27 @@ constexpr uint32 FoodItems[] = { 35953, 33454, 27854, 8952, 4599, 3771, 3770, 22
 constexpr uint32 DrinkItems[] = { 33445, 33444, 27860, 28399, 8766, 1645, 1708, 1205, 1179, 159 };
 constexpr float BuffRange = 40.0f;
 
+enum ClassModeSpell : uint32
+{
+    BattleStance = 2457,
+    DefensiveStance = 71,
+    BerserkerStance = 2458,
+    CatForm = 768,
+    BearForm = 5487,
+    DireBearForm = 9634,
+    MoonkinForm = 24858,
+    TreeOfLife = 33891,
+    BloodPresence = 48266,
+    FrostPresence = 48263,
+    AspectOfTheMonkey = 13163,
+    AspectOfTheHawk = 13165,
+    AspectOfTheDragonhawk = 61846,
+    Shadowform = 15473,
+    Metamorphosis = 47241,
+};
+
+constexpr uint32 DruidCombatForms[] = { CatForm, BearForm, DireBearForm, MoonkinForm, TreeOfLife };
+
 uint32 HighestKnownRank(Player const& caster, uint32 first)
 {
     uint32 best = 0;
@@ -78,6 +101,54 @@ uint32 HighestKnownRank(Player const& caster, uint32 first)
             best = rank;
 
     return best;
+}
+
+uint32 FirstKnownMode(Player const& player, std::initializer_list<uint32> spells)
+{
+    for (uint32 first : spells)
+        if (uint32 const spell = HighestKnownRank(player, first))
+            return spell;
+
+    return 0;
+}
+
+uint32 PreferredMode(Player const& player, BotTalentBuild const& build, bool fighting)
+{
+    switch (build.Class)
+    {
+        case CLASS_DRUID:
+            if (!fighting)
+                return 0;
+
+            if (build.Role == BotRole::Tank)
+                return FirstKnownMode(player, { DireBearForm, BearForm });
+
+            if (build.Role == BotRole::Healer)
+                return FirstKnownMode(player, { TreeOfLife });
+
+            return FirstKnownMode(player, { build.PrimaryTree == 1 ? CatForm : MoonkinForm });
+        case CLASS_WARRIOR:
+            if (build.Role == BotRole::Tank)
+                return FirstKnownMode(player, { DefensiveStance, BattleStance });
+
+            if (build.PrimaryTree == 1)
+                return FirstKnownMode(player, { BerserkerStance, BattleStance });
+
+            return FirstKnownMode(player, { BattleStance });
+        case CLASS_DEATH_KNIGHT:
+            if (build.Role == BotRole::Tank)
+                return FirstKnownMode(player, { FrostPresence, BloodPresence });
+
+            return FirstKnownMode(player, { BloodPresence });
+        case CLASS_HUNTER:
+            return FirstKnownMode(player, { AspectOfTheDragonhawk, AspectOfTheHawk, AspectOfTheMonkey });
+        case CLASS_PRIEST:
+            return fighting && build.PrimaryTree == 2 ? FirstKnownMode(player, { Shadowform }) : 0;
+        case CLASS_WARLOCK:
+            return fighting && build.PrimaryTree == 1 ? FirstKnownMode(player, { Metamorphosis }) : 0;
+        default:
+            return 0;
+    }
 }
 
 bool HasBuff(Player const& target, Buff const& buff, ObjectGuid caster = ObjectGuid::Empty)
@@ -245,6 +316,32 @@ bool BuffNearbyParty(Player& caster)
             return true;
 
     return false;
+}
+
+bool UpdateClassMode(Player& player, BotTalentBuild const& build, bool fighting)
+{
+    uint32 const spell = PreferredMode(player, build, fighting);
+    if (spell && (player.HasAura(spell) || player.HasSpellCooldown(spell)))
+        return false;
+
+    // Return to caster form for buffing and drinking, or before switching to a different combat form.
+    std::span<uint32 const> forms;
+    constexpr uint32 priestForms[] = { Shadowform };
+    if (build.Class == CLASS_DRUID)
+        forms = DruidCombatForms;
+    else if (build.Class == CLASS_PRIEST)
+        forms = priestForms;
+
+    for (uint32 form : forms)
+    {
+        if (!player.HasAura(form, player.GetGUID()))
+            continue;
+
+        player.RemoveAurasDueToSpell(form, player.GetGUID());
+        return true;
+    }
+
+    return spell && player.CastSpell(&player, spell, false) == SPELL_CAST_OK;
 }
 
 uint32 GetRefreshmentSpell(Player const& player, bool drink)

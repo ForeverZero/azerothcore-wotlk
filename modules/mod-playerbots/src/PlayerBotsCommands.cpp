@@ -113,6 +113,7 @@ struct PlayerBot
     float FollowTriggerDistance = frand(MinFollowTriggerDistance, MaxFollowTriggerDistance);
     std::optional<TimePoint> OutOfRangeSince;
     TimePoint NextBuffCheck{};
+    TimePoint NextModeCheck{};
     uint32 FoodSpell = 0;
     uint32 DrinkSpell = 0;
 };
@@ -951,6 +952,7 @@ void LeaveBotCombat(PlayerBot& bot, Player& player)
 {
     bot.State = BotState::Follow;
     bot.OutOfRangeSince.reset();
+    bot.NextModeCheck = {};
     StopBotMovement(player);
     player.AttackStop();
 }
@@ -1008,6 +1010,15 @@ bool UpdateBotRest(PlayerBot& bot, Player& player)
     return bot.FoodSpell || bot.DrinkSpell;
 }
 
+bool UpdateBotMode(PlayerBot& bot, Player& player, TimePoint now, bool fighting)
+{
+    if (now < bot.NextModeCheck || player.IsNonMeleeSpellCast(false))
+        return false;
+
+    bot.NextModeCheck = now + Seconds{1};
+    return PlayerBots::UpdateClassMode(player, *bot.Build, fighting);
+}
+
 void UpdateBotFollowing(PlayerBot& bot, Player& player, Player& owner, TimePoint now)
 {
     bool const idle = player.IsInMap(&owner) && player.InSamePhase(&owner) && !player.IsInCombat() &&
@@ -1027,6 +1038,9 @@ void UpdateBotFollowing(PlayerBot& bot, Player& player, Player& owner, TimePoint
 
     if (!bot.FoodSpell && !bot.DrinkSpell)
     {
+        if (UpdateBotMode(bot, player, now, false))
+            return;
+
         if (now < bot.NextBuffCheck)
         {
             UpdateFollow(bot, player, owner, now);
@@ -1085,8 +1099,14 @@ void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now
     if (StopBotRest(bot, player))
         return;
 
+    if (bot.State != BotState::Combat)
+        bot.NextModeCheck = {};
+
     bot.State = BotState::Combat;
     bot.OutOfRangeSince.reset();
+    if (UpdateBotMode(bot, player, now, true))
+        return;
+
     if (player.GetVictim() == target && player.HasUnitState(UNIT_STATE_MELEE_ATTACKING) &&
         player.GetMotionMaster()->GetMotionSlotType(MOTION_SLOT_ACTIVE) == CHASE_MOTION_TYPE)
         return;
