@@ -245,6 +245,8 @@ def loadout(pool, cls, role, spec, level, skills):
         if slot == 15:
             if cls == "ROGUE" and spec == "assa":
                 choices = [i for i in choices if i["subclass"] == 15]
+            elif cls == "ROGUE" and spec == "sub":
+                choices = [i for i in choices if i["subclass"] == 15] or choices
             elif shield:
                 choices = [i for i in choices if i["inventorytype"] != 17]
             elif prefer_two_hand:

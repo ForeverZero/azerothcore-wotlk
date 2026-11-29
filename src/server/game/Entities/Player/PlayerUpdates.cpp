@@ -136,6 +136,8 @@ void Player::Update(uint32 p_time)
         if (!IsInWorld())
             return;
 
+        UpdateEnchantTime(p_time);
+
         Unit const* victim = GetVictim();
         if (IsAlive() && victim && IsInMap(victim) && IsWithinMeleeRange(victim) && IsValidAttackTarget(victim))
         {

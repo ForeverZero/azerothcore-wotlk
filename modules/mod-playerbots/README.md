@@ -89,6 +89,13 @@ dispel magic or disease, and use Prayer of Mending on allies taking hits. Shadow
 over time active and use Mind Blast and Mind Flay from range. They use Mind Sear on safe packs and recover
 mana with Shadowfiend or Dispersion.
 
+Rogues build and spend combo points on the current target, maintain Slice and Dice, and interrupt
+interruptible casts with Kick. They coat weapons with level-appropriate Instant and Deadly Poison before combat.
+Assassination uses Mutilate with two daggers and Envenom on poisoned targets. Combat uses Sinister Strike
+and its offensive cooldowns, reserving Blade Flurry and Killing Spree for safe targets. Subtlety uses
+Hemorrhage or Backstab, closes with Shadowstep, and uses Shadow Dance for stealth attacks. Its equipment
+templates prefer a main-hand dagger when available.
+
 A bot goes offline when it is removed from the group. All bots you created go offline when you log out, leave your
 group, or the group disbands. The characters and their group memberships are held in memory.
 

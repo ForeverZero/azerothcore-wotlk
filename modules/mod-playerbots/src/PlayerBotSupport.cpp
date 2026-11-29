@@ -16,6 +16,7 @@
 #include "Player.h"
 #include "PlayerBotTalents.h"
 #include "SharedDefines.h"
+#include "Spell.h"
 #include "SpellAuras.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
@@ -1337,6 +1338,260 @@ enum class CombatStyle
     Ranged
 };
 
+enum RogueSpell : uint32
+{
+    Stealth = 1784,
+    CheapShot = 1833,
+    Garrote = 703,
+    Ambush = 8676,
+    Backstab = 53,
+    SinisterStrike = 1752,
+    Mutilate = 1329,
+    Hemorrhage = 16511,
+    SliceAndDice = 5171,
+    Eviscerate = 2098,
+    Rupture = 1943,
+    Envenom = 32645,
+    DeadlyPoison = 2818,
+    HungerForBlood = 51662,
+    HungerForBloodAura = 63848,
+    BladeFlurry = 13877,
+    KillingSpree = 51690,
+    AdrenalineRush = 13750,
+    Premeditation = 14183,
+    ShadowDance = 51713,
+    Shadowstep = 36554,
+    Kick = 1766,
+    Evasion = 5277,
+    Feint = 1966,
+    TricksOfTheTrade = 57934,
+};
+
+constexpr uint32 InstantPoisons[] = { 43231, 43230, 21927, 8928, 8927, 8926, 6950, 6949, 6947 };
+constexpr uint32 DeadlyPoisons[] = { 43233, 43232, 22054, 22053, 20844, 8985, 8984, 2893, 2892 };
+
+bool CoatWeapon(Player& player, WeaponAttackType hand, std::span<uint32 const> poisons)
+{
+    Item* weapon = player.GetWeaponForAttack(hand, true);
+    if (!weapon || weapon->GetEnchantmentId(TEMP_ENCHANTMENT_SLOT))
+        return false;
+
+    for (uint32 entry : poisons)
+    {
+        ItemTemplate const* item = sObjectMgr->GetItemTemplate(entry);
+        if (!item || player.GetLevel() < item->RequiredLevel || player.CanUseItem(item) != EQUIP_ERR_OK)
+            continue;
+
+        if (item->Spells[0].SpellId <= 0 || player.HasSpellCooldown(item->Spells[0].SpellId))
+            return false;
+
+        if (!player.GetItemCount(entry) && !player.AddItem(entry, 1))
+            return false;
+
+        Item* poison = player.GetItemByEntry(entry);
+        weapon = player.GetWeaponForAttack(hand, true);
+        if (!poison || !weapon || weapon->GetEnchantmentId(TEMP_ENCHANTMENT_SLOT))
+            return false;
+
+        SpellCastTargets targets;
+        targets.SetItemTarget(weapon);
+        player.CastItemUseSpell(poison, targets, 0, 0);
+        return true;
+    }
+
+    return false;
+}
+
+bool PrepareRoguePoisons(Player& player)
+{
+    Item const* mainHand = player.GetWeaponForAttack(BASE_ATTACK, true);
+    Item const* offHand = player.GetWeaponForAttack(OFF_ATTACK, true);
+    bool const useDeadly = mainHand && offHand && player.GetLevel() >= 30;
+    bool const mainHandFaster = useDeadly && mainHand->GetTemplate()->Delay < offHand->GetTemplate()->Delay;
+    if (mainHandFaster)
+        return CoatWeapon(player, BASE_ATTACK, DeadlyPoisons) || CoatWeapon(player, OFF_ATTACK, InstantPoisons);
+
+    return CoatWeapon(player, BASE_ATTACK, InstantPoisons) ||
+           (useDeadly ? CoatWeapon(player, OFF_ATTACK, DeadlyPoisons) : CoatWeapon(player, OFF_ATTACK, InstantPoisons));
+}
+
+bool PrepareStealthRogue(Player& player)
+{
+    return PrepareRoguePoisons(player) ||
+           (!player.HasStealthAura() && TryCombatSpell(player, player, Stealth));
+}
+
+bool HasDagger(Player const& player, WeaponAttackType hand)
+{
+    Item const* weapon = player.GetWeaponForAttack(hand, true);
+    return weapon && weapon->GetTemplate()->SubClass == ITEM_SUBCLASS_WEAPON_DAGGER;
+}
+
+bool CanKick(Unit const& enemy)
+{
+    for (CurrentSpellTypes type : { CURRENT_GENERIC_SPELL, CURRENT_CHANNELED_SPELL })
+    {
+        Spell const* cast = enemy.GetCurrentSpell(type);
+        if (!cast || (cast->getState() != SPELL_STATE_CASTING &&
+            (cast->getState() != SPELL_STATE_PREPARING || cast->GetCastTime() <= 0)))
+            continue;
+
+        SpellInfo const* spell = cast->GetSpellInfo();
+        if (spell->PreventionType == SPELL_PREVENTION_TYPE_SILENCE &&
+            (type == CURRENT_GENERIC_SPELL ? spell->InterruptFlags & SPELL_INTERRUPT_FLAG_INTERRUPT :
+                                            spell->ChannelInterruptFlags & CHANNEL_INTERRUPT_FLAG_INTERRUPT))
+            return true;
+    }
+
+    return false;
+}
+
+bool UseRogueDefense(Player& player, Unit& target)
+{
+    if (CanKick(target) && TryCombatSpell(player, target, Kick))
+        return true;
+
+    if (target.GetVictim() != &player)
+        return false;
+
+    if (player.GetHealthPct() < 40.0f && TryCombatSpell(player, player, Evasion))
+        return true;
+
+    return FindPartyTank(player) && TryCombatSpell(player, target, Feint);
+}
+
+bool OpenFromStealth(Player& player, Unit& target, bool preferBleed)
+{
+    if (!player.HasStealthAura() && !player.HasAura(ShadowDance))
+        return false;
+
+    if (player.GetComboPoints(&target) <= 3 && TryCombatSpell(player, target, Premeditation))
+        return true;
+
+    if (!target.isInFront(&player))
+    {
+        if (preferBleed && !target.HasAuraWithMechanic(1ULL << MECHANIC_BLEED) &&
+            TryCombatSpell(player, target, Garrote))
+            return true;
+
+        if (HasDagger(player, BASE_ATTACK) && TryCombatSpell(player, target, Ambush))
+            return true;
+
+        if (!target.GetAuraOfRankedSpell(Garrote, player.GetGUID()) && TryCombatSpell(player, target, Garrote))
+            return true;
+    }
+
+    return TryCombatSpell(player, target, CheapShot);
+}
+
+bool SpendRogueComboPoints(Player& player, Unit& target, bool assassination)
+{
+    uint8 const points = player.GetComboPoints(&target);
+    bool const longFight = DurableEnemy(player, target);
+    if (points >= 2 && target.GetHealthPct() > 30.0f && !player.GetAuraOfRankedSpell(SliceAndDice) &&
+        TryCombatSpell(player, player, SliceAndDice))
+        return true;
+
+    if (points < 4 && (points < 2 || target.GetHealthPct() > 20.0f))
+        return false;
+
+    if (assassination && target.GetAuraOfRankedSpell(DeadlyPoison, player.GetGUID()) &&
+        TryCombatSpell(player, target, Envenom))
+        return true;
+
+    if (points >= 4 && longFight && ApplyDamageAura(player, target, Rupture, 45.0f))
+        return true;
+
+    return TryCombatSpell(player, target, Eviscerate);
+}
+
+bool UseAssassinationAction(Player& player, Player&, Unit& target)
+{
+    if (!player.IsWithinMeleeRange(&target))
+        return false;
+
+    player.SetInFront(&target);
+    if (UseRogueDefense(player, target) || OpenFromStealth(player, target, true))
+        return true;
+
+    if (!player.HasAura(HungerForBloodAura) && target.HasAuraWithMechanic(1ULL << MECHANIC_BLEED) &&
+        TryCombatSpell(player, player, HungerForBlood))
+        return true;
+
+    if (SpendRogueComboPoints(player, target, true))
+        return true;
+
+    if (HasDagger(player, BASE_ATTACK) && HasDagger(player, OFF_ATTACK) &&
+        TryCombatSpell(player, target, Mutilate))
+        return true;
+
+    return TryCombatSpell(player, target, SinisterStrike);
+}
+
+bool UseCombatRogueAction(Player& player, Player& owner, Unit& target)
+{
+    if (player.HasAura(KillingSpree))
+        return true;
+
+    if (!player.IsWithinMeleeRange(&target))
+        return false;
+
+    player.SetInFront(&target);
+    if (UseRogueDefense(player, target))
+        return true;
+
+    if (Player* tank = FindPartyTank(player); tank && target.IsInCombatWith(tank) &&
+        TryCombatSpell(player, *tank, TricksOfTheTrade))
+        return true;
+
+    if (ReadySpell(player, BladeFlurry) && SafeDamageArea(player, owner, player, NOMINAL_MELEE_RANGE, 2) &&
+        TryCombatSpell(player, player, BladeFlurry))
+        return true;
+
+    bool const durable = DurableEnemy(player, target);
+    if (durable && player.GetPowerPct(POWER_ENERGY) < 45.0f &&
+        TryCombatSpell(player, player, AdrenalineRush))
+        return true;
+
+    if (durable && !player.HasAura(AdrenalineRush) && ReadySpell(player, KillingSpree) &&
+        SafeDamageArea(player, owner, player, 10.0f, 1) && TryCombatSpell(player, player, KillingSpree))
+        return true;
+
+    return SpendRogueComboPoints(player, target, false) || TryCombatSpell(player, target, SinisterStrike);
+}
+
+bool UseSubtletyAction(Player& player, Player& owner, Unit& target)
+{
+    if (!player.IsWithinMeleeRange(&target))
+    {
+        return target.GetVictim() != &player && owner.IsWithinDistInMap(&target, 35.0f) &&
+               TryCombatSpell(player, target, Shadowstep);
+    }
+
+    player.SetInFront(&target);
+    if (UseRogueDefense(player, target) ||
+        (player.HasAura(ShadowDance) && player.GetComboPoints(&target) >= 4 &&
+         SpendRogueComboPoints(player, target, false)) ||
+        OpenFromStealth(player, target, false))
+        return true;
+
+    bool const behind = !target.isInFront(&player);
+    bool const dagger = HasDagger(player, BASE_ATTACK);
+    bool const canOpener = dagger ||
+        (!target.GetAuraOfRankedSpell(Garrote, player.GetGUID()) && player.HasSpell(Garrote));
+    if (behind && canOpener && !player.HasAura(ShadowDance) && player.GetPowerPct(POWER_ENERGY) >= 60.0f &&
+        target.GetHealthPct() > 35.0f && TryCombatSpell(player, player, ShadowDance))
+        return true;
+
+    if (SpendRogueComboPoints(player, target, false) || TryCombatSpell(player, target, Hemorrhage))
+        return true;
+
+    if (behind && dagger && TryCombatSpell(player, target, Backstab))
+        return true;
+
+    return TryCombatSpell(player, target, SinisterStrike);
+}
+
 struct CombatBehavior
 {
     Unit* (*Select)(Player&, Player&);
@@ -1367,6 +1622,12 @@ CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build)
         CombatBehavior{ SelectHealingTarget, PreparePriest, UseHolyPriestAction, PositionHealer, CombatStyle::Healing },
         CombatBehavior{ SelectDamageTarget, PreparePriest, UseShadowAction, PositionShadowPriest, CombatStyle::Ranged }
     };
+    static constexpr std::array rogue
+    {
+        CombatBehavior{ SelectDamageTarget, PrepareStealthRogue, UseAssassinationAction, PositionRetribution },
+        CombatBehavior{ SelectDamageTarget, PrepareRoguePoisons, UseCombatRogueAction, PositionRetribution },
+        CombatBehavior{ SelectDamageTarget, PrepareStealthRogue, UseSubtletyAction, PositionRetribution }
+    };
     static constexpr std::array mage
     {
         CombatBehavior{ SelectDamageTarget, nullptr, UseArcaneAction, PositionCaster, CombatStyle::Ranged },
@@ -1387,6 +1648,9 @@ CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build)
 
     if (build.Class == CLASS_PRIEST && build.PrimaryTree < priest.size())
         return priest[build.PrimaryTree];
+
+    if (build.Class == CLASS_ROGUE && build.PrimaryTree < rogue.size())
+        return rogue[build.PrimaryTree];
 
     if (build.Class == CLASS_WARLOCK && build.PrimaryTree < warlock.size())
         return warlock[build.PrimaryTree];

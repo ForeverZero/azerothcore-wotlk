@@ -1460,7 +1460,12 @@ bool Player::TeleportTo(Map& map, Position const& position)
 bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientation, uint32 options /*= 0*/, Unit* target /*= nullptr*/, bool newInstance /*= false*/)
 {
     if (GetSession()->IsTransient())
-        return false;
+    {
+        Map* map = FindMap();
+        // Spell movement on the current map does not need a client teleport acknowledgement.
+        return map && mapid == map->GetId() && !newInstance && (options & TELE_TO_SPELL) &&
+               !GetTransport() && !GetVehicle() && TeleportTo(*map, Position(x, y, z, orientation));
+    }
 
     if (!MapMgr::IsValidMapCoord(mapid, x, y, z, orientation))
     {

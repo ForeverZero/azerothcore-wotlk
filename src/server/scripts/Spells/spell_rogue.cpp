@@ -19,10 +19,12 @@
 #include "CellImpl.h"
 #include "GameTime.h"
 #include "GridNotifiers.h"
+#include "Player.h"
 #include "SpellAuraEffects.h"
 #include "SpellMgr.h"
 #include "SpellScript.h"
 #include "SpellScriptLoader.h"
+#include "WorldSession.h"
 /*
  * Scripts for spells with SPELLFAMILY_ROGUE and SPELLFAMILY_GENERIC spells used by rogue players.
  * Ordered alphabetically using scriptname.
@@ -130,6 +132,10 @@ class spell_rog_blade_flurry : public AuraScript
             return false;
 
         Unit* _procTarget = eventInfo.GetActor()->SelectNearbyNoTotemTarget(eventInfo.GetProcTarget());
+        if (Player const* player = eventInfo.GetActor()->ToPlayer(); player && player->GetSession()->IsTransient() &&
+            _procTarget && (!_procTarget->IsInCombat() || _procTarget->HasBreakableByDamageCrowdControlAura()))
+            return false;
+
         if (_procTarget)
             _procTargetGUID = _procTarget->GetGUID();
         return _procTarget;
@@ -324,23 +330,29 @@ class spell_rog_killing_spree_aura : public AuraScript
 
     void HandleEffectPeriodic(AuraEffect const* /*aurEff*/)
     {
+        Player* rogue = GetTarget()->ToPlayer();
+        if (!rogue)
+            return;
+
+        bool const transient = rogue->GetSession()->IsTransient();
         while (!_targets.empty())
         {
             ObjectGuid guid = Acore::Containers::SelectRandomContainerElement(_targets);
             if (Unit* target = ObjectAccessor::GetUnit(*GetTarget(), guid))
             {
                 // xinef: target may be no longer valid
-                if (!GetTarget()->IsValidAttackTarget(target) || target->HasStealthAura() || target->HasInvisibilityAura())
+                if (!rogue->IsValidAttackTarget(target) || target->HasStealthAura() || target->HasInvisibilityAura() ||
+                    (transient && (!target->IsInCombat() || target->HasBreakableByDamageCrowdControlAura())))
                 {
                     _targets.remove(guid);
                     continue;
                 }
 
-                GetTarget()->CastSpell(target, SPELL_ROGUE_KILLING_SPREE_TELEPORT, true);
+                rogue->CastSpell(target, SPELL_ROGUE_KILLING_SPREE_TELEPORT, true);
 
                 // xinef: ensure fast coordinates switch, dont wait for client to send opcode
-                WorldLocation const& dest = GetTarget()->ToPlayer()->GetTeleportDest();
-                GetTarget()->ToPlayer()->UpdatePosition(dest, true);
+                if (!transient)
+                    rogue->UpdatePosition(rogue->GetTeleportDest(), true);
 
                 GetTarget()->CastSpell(target, SPELL_ROGUE_KILLING_SPREE_WEAPON_DMG, TriggerCastFlags(TRIGGERED_FULL_MASK & ~TRIGGERED_DONT_REPORT_CAST_ERROR));
                 break;
