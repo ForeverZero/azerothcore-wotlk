@@ -158,7 +158,7 @@ Unit* NearestOpponent(Player const& player, Player const& fighter)
     return nearest;
 }
 
-Unit* SelectAssistTarget(Player const& player, Player const& owner)
+Unit* SelectAssistTarget(Player& player, Player& owner)
 {
     if (player.IsInCombat())
         return NearestOpponent(player, player);
@@ -202,7 +202,7 @@ Player* AllyUnderAttack(Player const& player, Player const& owner, Unit const& t
     return ally;
 }
 
-Unit* SelectTankTarget(Player const& player, Player const& owner)
+Unit* SelectTankTarget(Player& player, Player& owner)
 {
     Unit* best = nullptr;
     auto bestScore = std::tuple(0, false, 0.0f);
@@ -241,7 +241,7 @@ Unit* SelectTankTarget(Player const& player, Player const& owner)
     return best;
 }
 
-enum ProtectionSpell : uint32
+enum PaladinSpell : uint32
 {
     RighteousFury = 25780,
     SealOfVengeance = 31801,
@@ -262,6 +262,21 @@ enum ProtectionSpell : uint32
     ShieldOfRighteousness = 53600,
     Consecration = 26573,
     HammerOfJustice = 853,
+    CrusaderStrike = 35395,
+    DivineStorm = 53385,
+    HammerOfWrath = 24275,
+    Exorcism = 879,
+    ArtOfWarQuickened = 53489,
+    ArtOfWarInstant = 59578,
+    AvengingWrath = 31884,
+    HolyLight = 635,
+    FlashOfLight = 19750,
+    HolyShock = 20473,
+    BeaconOfLight = 53563,
+    SacredShield = 53601,
+    DivineIllumination = 31842,
+    Cleanse = 4987,
+    Purify = 1152,
 };
 
 SpellInfo const* ReadySpell(Player& player, uint32 first)
@@ -282,7 +297,7 @@ bool TryCombatSpell(Player& player, Unit& target, uint32 first)
 
     if (&player != &target)
     {
-        float const range = spell->GetMaxRange(spell->IsPositive(), &player);
+        float const range = spell->GetMaxRange(player.IsFriendlyTo(&target), &player);
         if ((range > 0.0f && !player.IsWithinDistInMap(&target, range)) || !player.IsWithinLOSInMap(&target))
             return false;
     }
@@ -290,17 +305,20 @@ bool TryCombatSpell(Player& player, Unit& target, uint32 first)
     return player.CastSpell(&target, spell, false) == SPELL_CAST_OK;
 }
 
-bool PrepareProtectionPaladin(Player& player)
+bool PrepareMeleeSeal(Player& player)
 {
-    if (!player.HasAura(RighteousFury) && TryCombatSpell(player, player, RighteousFury))
-        return true;
-
     // The faction-specific seals replace Righteousness when learned.
     for (uint32 seal : { SealOfVengeance, SealOfCorruption, SealOfRighteousness, StartingSealOfRighteousness })
         if (player.HasSpell(seal))
             return !player.HasAura(seal) && TryCombatSpell(player, player, seal);
 
     return false;
+}
+
+bool PrepareProtectionPaladin(Player& player)
+{
+    return (!player.HasAura(RighteousFury) && TryCombatSpell(player, player, RighteousFury)) ||
+           PrepareMeleeSeal(player);
 }
 
 bool IsFightingParty(Player const& player, Player const& owner, Unit const& enemy)
@@ -337,7 +355,7 @@ bool SafeDamageArea(Player const& player, Player const& owner, Unit const& cente
     return !blocker && count >= minimum;
 }
 
-bool UseProtectionPaladinAction(Player& player, Player const& owner, Unit& target)
+bool UseProtectionPaladinAction(Player& player, Player& owner, Unit& target)
 {
     if (!player.HasAura(Forbearance))
     {
@@ -400,25 +418,16 @@ bool UseProtectionPaladinAction(Player& player, Player const& owner, Unit& targe
            TryCombatSpell(player, target, HammerOfTheRighteous);
 }
 
-bool PositionTank(Player& player, Player const& owner, Unit& enemy, BotCombatState& state, TimePoint now)
+bool MoveAroundEnemy(Player& player, Unit& enemy, float frontAngle, BotCombatState& state, TimePoint now)
 {
-    MotionMaster* motion = player.GetMotionMaster();
-    if (!enemy.ToCreature() || enemy.GetVictim() != &player || !player.IsWithinMeleeRange(&enemy))
-        return false;
-
-    if (motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == POINT_MOTION_TYPE && !player.IsStopped())
-        return true;
-
-    if (now < state.NextPositionCheck || !owner.IsAlive() || !enemy.IsWithinDistInMap(&owner, 15.0f) ||
-        !enemy.isInFront(&owner) || !enemy.IsStopped() || player.IsImmobilizedState())
+    if (now < state.NextPositionCheck || !enemy.IsStopped() || player.IsImmobilizedState())
         return false;
 
     state.NextPositionCheck = now + Seconds{2};
 
-    // Step around the nearer flank, keeping melee range and moving the enemy's front away from the summoner.
-    float const ownerAngle = enemy.GetAbsoluteAngle(&owner);
-    float const side = std::sin(enemy.GetAbsoluteAngle(&player) - ownerAngle) < 0.0f ? -1.0f : 1.0f;
-    float const angle = ownerAngle + side * (float(M_PI) * 2.0f / 3.0f);
+    // Step around the nearer flank while staying within melee range.
+    float const side = std::sin(enemy.GetAbsoluteAngle(&player) - frontAngle) < 0.0f ? -1.0f : 1.0f;
+    float const angle = frontAngle + side * (float(M_PI) * 2.0f / 3.0f);
     float x, y, z;
     enemy.GetNearPoint(&player, x, y, z, player.GetCombatReach(), 0.0f, angle);
     Position const destination(x, y, z);
@@ -427,16 +436,267 @@ bool PositionTank(Player& player, Player const& owner, Unit& enemy, BotCombatSta
         player.GetExactDist(destination) < 1.0f)
         return false;
 
-    motion->MovePoint(TankPositionPoint, destination, FORCED_MOVEMENT_NONE, 0.0f, true, false);
+    player.GetMotionMaster()->MovePoint(TankPositionPoint, destination, FORCED_MOVEMENT_NONE, 0.0f, true, false);
+    return true;
+}
+
+bool IsRepositioning(Player& player)
+{
+    return player.GetMotionMaster()->GetMotionSlotType(MOTION_SLOT_ACTIVE) == POINT_MOTION_TYPE &&
+           !player.IsStopped();
+}
+
+bool PositionTank(Player& player, Player const& owner, Unit& enemy, BotCombatState& state, TimePoint now)
+{
+    if (!enemy.ToCreature() || enemy.GetVictim() != &player || !player.IsWithinMeleeRange(&enemy))
+        return false;
+
+    return IsRepositioning(player) ||
+           (owner.IsAlive() && enemy.IsWithinDistInMap(&owner, 15.0f) && enemy.isInFront(&owner) &&
+            MoveAroundEnemy(player, enemy, enemy.GetAbsoluteAngle(&owner), state, now));
+}
+
+Player* FindPartyTank(Player const& player)
+{
+    if (Group const* group = player.GetGroup())
+        for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+            if (Player* member = ref->GetSource(); member && member != &player && member->IsAlive() &&
+                player.IsWithinDistInMap(member, CombatAssistRange) && (PartyRole(*member) & lfg::PLAYER_ROLE_TANK))
+                return member;
+
+    return nullptr;
+}
+
+Unit* SelectRetributionTarget(Player& player, Player& owner)
+{
+    if (Player const* tank = FindPartyTank(player))
+        if (Unit* target = tank->GetVictim(); target && player.IsWithinDistInMap(target, CombatAssistRange) &&
+            target->IsInCombatWith(tank) && CanAttack(player, *target))
+            return target;
+
+    return SelectAssistTarget(player, owner);
+}
+
+bool UseRetributionAction(Player& player, Player& owner, Unit& target)
+{
+    bool const melee = player.IsWithinMeleeRange(&target);
+    bool const artOfWar = player.HasAura(ArtOfWarInstant) ||
+        (melee && player.IsStopped() && player.HasAura(ArtOfWarQuickened));
+    if (player.GetHealthPct() < 35.0f && artOfWar && TryCombatSpell(player, player, FlashOfLight))
+        return true;
+
+    if (player.GetHealthPct() < 35.0f && !player.HasAura(Forbearance) &&
+        TryCombatSpell(player, player, DivineProtection))
+        return true;
+
+    if (target.IsNonMeleeSpellCast(false) && TryCombatSpell(player, target, HammerOfJustice))
+        return true;
+
+    if (PrepareMeleeSeal(player))
+        return true;
+
+    // Save the offensive cooldown for targets that are likely to live through several attacks.
+    if (Creature const* creature = target.ToCreature(); melee && creature && creature->isElite() &&
+        target.GetHealthPct() > 60.0f && target.GetMaxHealth() > player.GetMaxHealth() &&
+        TryCombatSpell(player, player, AvengingWrath))
+        return true;
+
+    uint32 const judgement = player.HasSpell(JudgementOfWisdom) ? JudgementOfWisdom : JudgementOfLight;
+    if (TryCombatSpell(player, target, judgement))
+        return true;
+
+    if (target.GetHealthPct() <= 20.0f && TryCombatSpell(player, target, HammerOfWrath))
+        return true;
+
+    if (melee && TryCombatSpell(player, target, CrusaderStrike))
+        return true;
+
+    if (melee && ReadySpell(player, DivineStorm) && SafeDamageArea(player, owner, player, 8.0f, 1) &&
+        TryCombatSpell(player, player, DivineStorm))
+        return true;
+
+    return artOfWar && TryCombatSpell(player, target, Exorcism);
+}
+
+bool PositionRetribution(Player& player, Player const&, Unit& target, BotCombatState& state, TimePoint now)
+{
+    if (!target.ToCreature() || target.GetVictim() == &player || !player.IsWithinMeleeRange(&target))
+        return false;
+
+    return IsRepositioning(player) ||
+           (target.isInFront(&player) && MoveAroundEnemy(player, target, target.GetOrientation(), state, now));
+}
+
+template <typename Visitor>
+void VisitHealingParty(Player& player, Player& owner, Visitor const& visit)
+{
+    auto consider = [&](Player& member)
+    {
+        if (member.IsAlive() && player.IsWithinDistInMap(&member, CombatAssistRange) &&
+            player.IsValidAssistTarget(&member))
+            visit(member);
+    };
+
+    visit(player);
+    consider(owner);
+    if (Group const* group = player.GetGroup())
+        for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+            if (Player* member = ref->GetSource(); member && member != &owner && member != &player)
+                consider(*member);
+}
+
+Unit* SelectHolyTarget(Player& player, Player& owner)
+{
+    bool fighting = player.IsInCombat();
+    Unit* best = nullptr;
+    float score = 0.0f;
+    Player* tank = FindPartyTank(player);
+    VisitHealingParty(player, owner, [&](Player& ally)
+    {
+        fighting |= ally.IsInCombat();
+        if (ally.GetHealthPct() >= 95.0f)
+            return;
+
+        float const urgency = 100.0f - ally.GetHealthPct() + (&ally == tank ? 12.0f : 0.0f) +
+            (!ally.getAttackers().empty() ? 8.0f : 0.0f) -
+            (player.IsWithinDistInMap(&ally, 38.0f) && player.IsWithinLOSInMap(&ally) ? 0.0f : 15.0f);
+        if (!best || urgency > score)
+        {
+            score = urgency;
+            best = &ally;
+        }
+    });
+
+    if (!fighting)
+        return nullptr;
+
+    if (best)
+        return best;
+
+    if (tank)
+        return tank;
+
+    return owner.IsAlive() && player.IsWithinDistInMap(&owner, CombatAssistRange) ? &owner : &player;
+}
+
+bool DispelPartyMember(Player& player, Player& owner, Unit& ally)
+{
+    uint32 const ability = player.HasSpell(Cleanse) ? Cleanse : Purify;
+    SpellInfo const* spell = ReadySpell(player, ability);
+    if (!spell)
+        return false;
+
+    uint32 mask = 0;
+    for (SpellEffectInfo const& effect : spell->Effects)
+        if (effect.Effect == SPELL_EFFECT_DISPEL)
+            mask |= SpellInfo::GetDispelMask(DispelType(effect.MiscValue));
+
+    auto hasDebuff = [&](Unit& candidate)
+    {
+        if (&candidate != &player &&
+            (!player.IsWithinDistInMap(&candidate, spell->GetMaxRange(true, &player)) ||
+             !player.IsWithinLOSInMap(&candidate)))
+            return false;
+
+        DispelChargesList auras;
+        candidate.GetDispellableAuraList(&player, mask, auras, spell);
+        return !auras.empty();
+    };
+
+    Unit* target = hasDebuff(ally) ? &ally : nullptr;
+    if (!target)
+        VisitHealingParty(player, owner, [&](Player& member)
+        {
+            if (!target && &member != &ally && hasDebuff(member))
+                target = &member;
+        });
+
+    return target && player.CastSpell(target, spell, false) == SPELL_CAST_OK;
+}
+
+bool UseHolyAction(Player& player, Player& owner, Unit& ally)
+{
+    float const health = ally.GetHealthPct();
+    if (health < 55.0f && player.HasAura(DivinePlea))
+    {
+        // Divine Plea reduces healing while active.
+        player.RemoveAurasDueToSpell(DivinePlea, player.GetGUID());
+        return true;
+    }
+
+    if (health < 20.0f && !ally.HasAura(Forbearance) && TryCombatSpell(player, ally, LayOnHands))
+        return true;
+
+    if (health < 65.0f && TryCombatSpell(player, ally, HolyShock))
+        return true;
+
+    if (health >= 40.0f && health < 90.0f && player.GetPowerPct(POWER_MANA) < 65.0f &&
+        TryCombatSpell(player, player, DivineIllumination))
+        return true;
+
+    if (health < 65.0f && TryCombatSpell(player, ally, HolyLight))
+        return true;
+
+    if (health < 90.0f && TryCombatSpell(player, ally, FlashOfLight))
+        return true;
+
+    if (health < 80.0f && !player.HasSpell(FlashOfLight) && TryCombatSpell(player, ally, HolyLight))
+        return true;
+
+    if (health >= 65.0f && DispelPartyMember(player, owner, ally))
+        return true;
+
+    if (health < 75.0f)
+        return false;
+
+    Player* tank = FindPartyTank(player);
+    if (!tank && owner.IsAlive() && player.IsValidAssistTarget(&owner))
+        tank = &owner;
+
+    if (tank && ((!tank->HasAura(BeaconOfLight, player.GetGUID()) && TryCombatSpell(player, *tank, BeaconOfLight)) ||
+                 (!tank->HasAura(SacredShield, player.GetGUID()) && TryCombatSpell(player, *tank, SacredShield))))
+        return true;
+
+    return player.GetPowerPct(POWER_MANA) < 40.0f && health >= 90.0f && !player.HasAura(DivinePlea) &&
+           TryCombatSpell(player, player, DivinePlea);
+}
+
+bool PositionHealer(Player& player, Player const&, Unit& ally, BotCombatState& state, TimePoint now)
+{
+    MotionMaster* motion = player.GetMotionMaster();
+    float const range = ally.GetHealthPct() < 90.0f ? 35.0f : 27.0f;
+    if (&player == &ally || (player.IsWithinDistInMap(&ally, range) && player.IsWithinLOSInMap(&ally)))
+    {
+        if (motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == FOLLOW_MOTION_TYPE)
+        {
+            motion->MovementExpiredOnSlot(MOTION_SLOT_ACTIVE);
+            player.StopMoving();
+        }
+
+        state.FollowTarget.Clear();
+        return false;
+    }
+
+    if (player.IsImmobilizedState())
+        return false;
+
+    if (state.FollowTarget == ally.GetGUID() && motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == FOLLOW_MOTION_TYPE &&
+        now < state.NextPositionCheck)
+        return true;
+
+    state.FollowTarget = ally.GetGUID();
+    state.NextPositionCheck = now + Seconds{2};
+    motion->MoveFollow(&ally, 2.0f, float(M_PI), MOTION_SLOT_ACTIVE, false);
     return true;
 }
 
 struct CombatBehavior
 {
-    Unit* (*Select)(Player const&, Player const&);
+    Unit* (*Select)(Player&, Player&);
     bool (*Prepare)(Player&);
-    bool (*Act)(Player&, Player const&, Unit&);
+    bool (*Act)(Player&, Player&, Unit&);
     bool (*Position)(Player&, Player const&, Unit&, BotCombatState&, TimePoint);
+    bool FriendlyTarget = false;
 };
 
 CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build)
@@ -446,8 +706,25 @@ CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build)
     {
         SelectTankTarget, PrepareProtectionPaladin, UseProtectionPaladinAction, PositionTank
     };
-    if (build.Class == CLASS_PALADIN && build.Role == BotRole::Tank && build.Abbreviation == "prot")
-        return protectionPaladin;
+    static constexpr CombatBehavior retributionPaladin
+    {
+        SelectRetributionTarget, PrepareMeleeSeal, UseRetributionAction, PositionRetribution
+    };
+    static constexpr CombatBehavior holyPaladin
+    {
+        SelectHolyTarget, nullptr, UseHolyAction, PositionHealer, true
+    };
+    if (build.Class == CLASS_PALADIN)
+    {
+        if (build.Role == BotRole::Tank && build.Abbreviation == "prot")
+            return protectionPaladin;
+
+        if (build.Role == BotRole::Dps && build.Abbreviation == "ret")
+            return retributionPaladin;
+
+        if (build.Role == BotRole::Healer && build.Abbreviation == "holy")
+            return holyPaladin;
+    }
 
     return assist;
 }
@@ -699,7 +976,7 @@ bool PrepareForCombat(Player& player, BotTalentBuild const& build)
     return behavior.Prepare && behavior.Prepare(player);
 }
 
-ObjectGuid SelectCombatTarget(Player const& player, Player const& owner, BotTalentBuild const& build)
+ObjectGuid SelectCombatTarget(Player& player, Player& owner, BotTalentBuild const& build)
 {
     if (Unit const* target = GetCombatBehavior(build).Select(player, owner))
         return target->GetGUID();
@@ -707,31 +984,43 @@ ObjectGuid SelectCombatTarget(Player const& player, Player const& owner, BotTale
     return ObjectGuid::Empty;
 }
 
-void UpdateCombat(Player& player, Player const& owner, BotTalentBuild const& build, ObjectGuid targetGuid,
+void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, ObjectGuid targetGuid,
     BotCombatState& state, TimePoint now)
 {
     Unit* target = ObjectAccessor::GetUnit(player, targetGuid);
-    if (!target || !CanAttack(player, *target) || player.IsCrowdControlled() ||
-        player.IsNonMeleeSpellCast(false))
+    if (!target || player.IsCrowdControlled() || player.IsNonMeleeSpellCast(false))
+        return;
+
+    CombatBehavior const& behavior = GetCombatBehavior(build);
+    bool const validTarget = behavior.FriendlyTarget ? target->IsAlive() && player.IsValidAssistTarget(target) :
+                                                      CanAttack(player, *target);
+    if (!validTarget)
         return;
 
     bool const sameTarget = player.GetVictim() == target;
-    if (!sameTarget)
+    if (player.GetVictim() && (behavior.FriendlyTarget || !sameTarget))
     {
         state.NextPositionCheck = {};
-        if (player.GetVictim())
-        {
-            MotionMaster* motion = player.GetMotionMaster();
-            MovementGeneratorType const movement = motion->GetMotionSlotType(MOTION_SLOT_ACTIVE);
-            if (movement == CHASE_MOTION_TYPE || movement == POINT_MOTION_TYPE)
-                motion->MovementExpiredOnSlot(MOTION_SLOT_ACTIVE);
+        MotionMaster* motion = player.GetMotionMaster();
+        MovementGeneratorType const movement = motion->GetMotionSlotType(MOTION_SLOT_ACTIVE);
+        if (movement == CHASE_MOTION_TYPE || movement == POINT_MOTION_TYPE)
+            motion->MovementExpiredOnSlot(MOTION_SLOT_ACTIVE);
 
-            player.AttackStop();
-            return;
-        }
+        player.AttackStop();
+        return;
     }
 
-    CombatBehavior const& behavior = GetCombatBehavior(build);
+    if (behavior.FriendlyTarget)
+    {
+        if ((!behavior.Position || !behavior.Position(player, owner, *target, state, now)) && behavior.Act)
+            behavior.Act(player, owner, *target);
+
+        return;
+    }
+
+    if (!sameTarget)
+        state.NextPositionCheck = {};
+
     if (behavior.Act && behavior.Act(player, owner, *target))
         return;
 

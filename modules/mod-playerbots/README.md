@@ -64,6 +64,15 @@ maintain Righteous Fury and the best learned tanking seal, use defensive cooldow
 judgements, shield attacks and other threat abilities as they become available. They avoid damage that would break
 crowd control or pull another group. Low-level paladins use the abilities they know and fill gaps with auto-attacks.
 
+Retribution paladins focus the party tank's target when available and move to a safe flank when they can.
+They use learned judgements, Crusader Strike, Hammer of Wrath, and The Art of War procs. They use Divine Storm
+when nearby enemies are engaged and free of breakable crowd control.
+
+Holy paladins prioritize injured or threatened party members. They move into healing range and line of sight,
+then stop to cast. They use Holy Light before faster heals are learned, dispel harmful effects, and maintain
+Beacon of Light and Sacred Shield on the tank when healing pressure allows. They use Divine Plea only while
+the party is stable and cancel it when urgent healing is needed.
+
 A bot goes offline when it is removed from the group. All bots you created go offline when you log out, leave your
 group, or the group disbands. The characters and their group memberships are held in memory.
 

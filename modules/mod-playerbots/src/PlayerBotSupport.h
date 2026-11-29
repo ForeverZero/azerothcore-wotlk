@@ -14,14 +14,15 @@ struct BotTalentBuild;
 struct BotCombatState
 {
     TimePoint NextPositionCheck{};
+    ObjectGuid FollowTarget;
 };
 
 bool BuffNearbyParty(Player& caster);
 uint32 GetRefreshmentSpell(Player const& player, bool drink);
 bool UpdateClassMode(Player& player, BotTalentBuild const& build, bool fighting);
 bool PrepareForCombat(Player& player, BotTalentBuild const& build);
-ObjectGuid SelectCombatTarget(Player const& player, Player const& owner, BotTalentBuild const& build);
-void UpdateCombat(Player& player, Player const& owner, BotTalentBuild const& build, ObjectGuid target,
+ObjectGuid SelectCombatTarget(Player& player, Player& owner, BotTalentBuild const& build);
+void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, ObjectGuid target,
     BotCombatState& state, TimePoint now);
 }
 
