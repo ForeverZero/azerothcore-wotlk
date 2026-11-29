@@ -55,9 +55,14 @@ stance, tank Death Knights use Frost Presence, and DPS Death Knights use Blood P
 Dragonhawk, then Hawk, then Monkey. Demonology Warlocks use Metamorphosis in combat when it is ready.
 
 Bots enter Combat state when they find an eligible opponent already fighting them or a teammate within 100 yards.
-They prioritize their own opponents and keep the current opponent while it remains eligible. When assisting,
-they check their summoner first. They chase into melee range and auto-attack, then resume following once they have
-no target.
+The combat engine selects behavior by class, role, and specialization. The default behavior prioritizes the bot's
+own opponents, assists the summoner and then other nearby teammates, and chases into melee range to auto-attack.
+
+Protection paladins prioritize enemies attacking nearby healers or low-health allies. They use single-target or
+group taunts to recover enemies, and reposition held targets away from the summoner when there is room. They
+maintain Righteous Fury and the best learned tanking seal, use defensive cooldowns at low health, and use learned
+judgements, shield attacks and other threat abilities as they become available. They avoid damage that would break
+crowd control or pull another group. Low-level paladins use the abilities they know and fill gaps with auto-attacks.
 
 A bot goes offline when it is removed from the group. All bots you created go offline when you log out, leave your
 group, or the group disbands. The characters and their group memberships are held in memory.

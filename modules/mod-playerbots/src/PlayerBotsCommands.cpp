@@ -17,7 +17,6 @@
 
 #include "CharacterCache.h"
 #include "Chat.h"
-#include "CombatManager.h"
 #include "CommandScript.h"
 #include "Common.h"
 #include "Creature.h"
@@ -114,6 +113,7 @@ struct PlayerBot
     std::optional<TimePoint> OutOfRangeSince;
     TimePoint NextBuffCheck{};
     TimePoint NextModeCheck{};
+    PlayerBots::BotCombatState CombatState;
     uint32 FoodSpell = 0;
     uint32 DrinkSpell = 0;
 };
@@ -823,7 +823,7 @@ void StopBotMovement(Player& player)
 {
     MotionMaster* motion = player.GetMotionMaster();
     MovementGeneratorType const movement = motion->GetMotionSlotType(MOTION_SLOT_ACTIVE);
-    if (movement == FOLLOW_MOTION_TYPE || movement == CHASE_MOTION_TYPE)
+    if (movement == FOLLOW_MOTION_TYPE || movement == CHASE_MOTION_TYPE || movement == POINT_MOTION_TYPE)
         motion->MovementExpiredOnSlot(MOTION_SLOT_ACTIVE);
 
     player.StopMoving();
@@ -885,74 +885,12 @@ void UpdateFollow(PlayerBot& bot, Player& player, Player& owner, TimePoint now)
     motion->MoveFollow(&owner, radius - player.GetCombatReach(), angle, MOTION_SLOT_ACTIVE, false);
 }
 
-Unit* FindCombatOpponent(Player const& bot, Player const& fighter)
-{
-    if (!fighter.IsAlive() || !fighter.IsInCombat())
-        return nullptr;
-
-    // Keep a valid attack going until it ends so several enemies do not cause repeated target changes.
-    Unit const* current = bot.GetVictim();
-    Unit* nearest = nullptr;
-    float nearestDistance = 0.0f;
-    auto consider = [&](CombatReference const* reference)
-    {
-        Unit* target = reference->GetOther(&fighter);
-        if (reference->IsSuppressedFor(&fighter) || !CombatManager::CanBeginCombat(&bot, target) ||
-            !bot.IsValidAttackTarget(target))
-            return;
-
-        if (Creature const* creature = target->ToCreature(); creature && creature->IsEvadingAttacks())
-            return;
-
-        float const distance = bot.GetExactDist(target->GetPosition());
-        if (target == current || (!nearest || (nearest != current && distance < nearestDistance)))
-        {
-            nearest = target;
-            nearestDistance = distance;
-        }
-    };
-
-    CombatManager const& combat = fighter.GetCombatManager();
-    for (auto const& [guid, reference] : combat.GetPvECombatRefs())
-        consider(reference);
-
-    for (auto const& [guid, reference] : combat.GetPvPCombatRefs())
-        consider(reference);
-
-    return nearest;
-}
-
-Unit* SelectBotCombatTarget(Player const& bot, Player const& owner)
-{
-    constexpr float assistRange = 100.0f;
-    if (bot.IsInCombat())
-        return FindCombatOpponent(bot, bot);
-
-    if (bot.IsWithinDistInMap(&owner, assistRange))
-        if (Unit* target = FindCombatOpponent(bot, owner))
-            return target;
-
-    if (Group const* group = bot.GetGroup())
-    {
-        for (GroupReference const* member = group->GetFirstMember(); member; member = member->next())
-        {
-            Player const* teammate = member->GetSource();
-            if (!teammate || teammate == &bot || teammate == &owner || !bot.IsWithinDistInMap(teammate, assistRange))
-                continue;
-
-            if (Unit* target = FindCombatOpponent(bot, *teammate))
-                return target;
-        }
-    }
-
-    return nullptr;
-}
-
 void LeaveBotCombat(PlayerBot& bot, Player& player)
 {
     bot.State = BotState::Follow;
     bot.OutOfRangeSince.reset();
     bot.NextModeCheck = {};
+    bot.CombatState = {};
     StopBotMovement(player);
     player.AttackStop();
 }
@@ -1048,7 +986,7 @@ void UpdateBotFollowing(PlayerBot& bot, Player& player, Player& owner, TimePoint
         }
 
         bot.NextBuffCheck = now + Milliseconds{1500};
-        if (PlayerBots::BuffNearbyParty(player))
+        if (PlayerBots::PrepareForCombat(player, *bot.Build) || PlayerBots::BuffNearbyParty(player))
             return;
     }
 
@@ -1082,9 +1020,9 @@ void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now
         return;
     }
 
-    Unit* target = nullptr;
+    ObjectGuid target;
     if (player.IsInMap(owner) && player.InSamePhase(owner) && !player.IsMounted() && !player.GetVehicle())
-        target = SelectBotCombatTarget(player, *owner);
+        target = PlayerBots::SelectCombatTarget(player, *owner, *bot.Build);
 
     if (!target)
     {
@@ -1100,26 +1038,17 @@ void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now
         return;
 
     if (bot.State != BotState::Combat)
+    {
         bot.NextModeCheck = {};
+        StopBotMovement(player);
+    }
 
     bot.State = BotState::Combat;
     bot.OutOfRangeSince.reset();
     if (UpdateBotMode(bot, player, now, true))
         return;
 
-    if (player.GetVictim() == target && player.HasUnitState(UNIT_STATE_MELEE_ATTACKING) &&
-        player.GetMotionMaster()->GetMotionSlotType(MOTION_SLOT_ACTIVE) == CHASE_MOTION_TYPE)
-        return;
-
-    ObjectGuid const botGuid = player.GetGUID();
-    ObjectGuid const targetGuid = target->GetGUID();
-    if (player.GetVictim() != target || !player.HasUnitState(UNIT_STATE_MELEE_ATTACKING))
-        if (!player.Attack(target, true))
-            return;
-
-    if (Player* attacker = ObjectAccessor::FindPlayer(botGuid))
-        if (Unit* victim = attacker->GetVictim(); victim && victim->GetGUID() == targetGuid)
-            attacker->GetMotionMaster()->MoveChase(victim);
+    PlayerBots::UpdateCombat(player, *owner, *bot.Build, target, bot.CombatState, now);
 }
 
 void QueueOwnerLogout(ObjectGuid owner)
