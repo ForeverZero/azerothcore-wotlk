@@ -138,10 +138,10 @@ bool IsDuelOpponent(Player const& player, Unit const& target)
     return HasActiveDuel(player) && target.GetAffectingPlayer() == player.duel->Opponent;
 }
 
-bool CanAttack(Player const& player, Unit const& target)
+bool CanAttack(Player const& player, Unit const& target, bool includeControlled = false)
 {
     if (!CombatManager::CanBeginCombat(&player, &target) || !player.IsValidAttackTarget(&target) ||
-        target.HasBreakableByDamageCrowdControlAura())
+        (!includeControlled && target.HasBreakableByDamageCrowdControlAura()))
         return false;
 
     Creature const* creature = target.ToCreature();
@@ -149,7 +149,7 @@ bool CanAttack(Player const& player, Unit const& target)
 }
 
 template <typename Visitor>
-void VisitOpponents(Player const& player, Player const& fighter, Visitor&& visit)
+void VisitOpponents(Player const& player, Player const& fighter, Visitor&& visit, bool includeControlled = false)
 {
     if (!fighter.IsAlive() || !fighter.IsInCombat())
         return;
@@ -157,7 +157,8 @@ void VisitOpponents(Player const& player, Player const& fighter, Visitor&& visit
     auto consider = [&](CombatReference const* reference)
     {
         Unit* target = reference->GetOther(&fighter);
-        if (!reference->IsSuppressedFor(&fighter) && !IsDuelOpponent(fighter, *target) && CanAttack(player, *target))
+        if (!reference->IsSuppressedFor(&fighter) && !IsDuelOpponent(fighter, *target) &&
+            CanAttack(player, *target, includeControlled))
             visit(*target);
     };
 
@@ -3163,37 +3164,169 @@ bool PrepareHunterPet(Player& player, uint32& entry)
     return false;
 }
 
-bool ResurrectNearbyParty(Player& player)
+namespace
 {
+constexpr uint32 Rebirth = 20484;
+constexpr uint32 Reincarnation = 20608;
+constexpr uint32 ReincarnationResurrection = 21169;
+constexpr uint32 Ankh = 17030;
+constexpr uint32 GlyphOfRenewedLife = 58059;
+constexpr uint32 CreateSoulstone = 693;
+constexpr uint32 SoulstoneVisual = 99;
+constexpr uint32 SoulstoneIcon = 92;
+constexpr std::array SoulstoneResurrections{ 3026u, 20758u, 20759u, 20760u, 20761u, 27240u, 47882u };
+constexpr std::array SoulstoneAuras{ 20707u, 20762u, 20763u, 20764u, 20765u, 27239u, 47883u };
+
+bool NearbyPartyInCombat(Player const& player)
+{
+    if (player.IsInCombat())
+        return true;
+
+    if (Group const* group = player.GetGroup())
+        for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+            if (Player const* member = ref->GetSource(); member && member->IsInCombat() &&
+                player.InSamePhase(member) && player.IsWithinDistInMap(member, CombatAssistRange))
+                return true;
+
+    return false;
+}
+
+int ResurrectionRolePriority(Player& player)
+{
+    uint8 const role = PartyRole(player);
+    if (!(role & (lfg::PLAYER_ROLE_HEALER | lfg::PLAYER_ROLE_TANK | lfg::PLAYER_ROLE_DAMAGE)))
+        return player.HasHealSpec() ? 2 : player.HasTankSpec() ? 1 : 0;
+
+    return (role & lfg::PLAYER_ROLE_HEALER) ? 2 : (role & lfg::PLAYER_ROLE_TANK) ? 1 : 0;
+}
+}
+
+void RestockReincarnation(Player& player)
+{
+    if (player.HasSpell(Reincarnation) && !player.HasAura(GlyphOfRenewedLife) && !player.HasItemCount(Ankh))
+        player.AddItem(Ankh, 1);
+}
+
+bool TryBattleSelfResurrection(Player& player)
+{
+    uint32 const spellId = player.GetUInt32Value(PLAYER_SELF_RES_SPELL);
+    if ((spellId != ReincarnationResurrection &&
+        std::ranges::find(SoulstoneResurrections, spellId) == SoulstoneResurrections.end()) ||
+        player.HasSpellCooldown(spellId) || player.HasGhostAura() || !NearbyPartyInCombat(player))
+        return false;
+
+    SpellInfo const* spell = sSpellMgr->GetSpellInfo(spellId);
+    if (!spell || (player.HasPreventResurectionAura() && !spell->HasAttribute(SPELL_ATTR7_BYPASS_NO_RESURRECTION_AURA)))
+        return false;
+
+    if (player.CastSpell(&player, spell, false) != SPELL_CAST_OK)
+        return false;
+
+    player.SetUInt32Value(PLAYER_SELF_RES_SPELL, 0);
+    return true;
+}
+
+bool PrepareSoulstone(Player& player)
+{
+    if (player.getClass() != CLASS_WARLOCK || NearbyPartyInCombat(player))
+        return false;
+
+    SpellInfo const* create = sSpellMgr->GetSpellInfo(HighestKnownRank(player, CreateSoulstone));
+    Group const* group = player.GetGroup();
+    if (!create || !group)
+        return false;
+
+    uint32 const entry = create->Effects[EFFECT_0].ItemType;
+    ItemTemplate const* item = sObjectMgr->GetItemTemplate(entry);
+    SpellInfo const* use = item ? sSpellMgr->GetSpellInfo(item->Spells[0].SpellId) : nullptr;
+    if (!use || std::ranges::any_of(SoulstoneAuras, [&](uint32 aura) { return player.HasSpellCooldown(aura); }))
+        return false;
+
+    Player* target = nullptr;
+    int priority = 0;
+    for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+    {
+        Player* member = ref->GetSource();
+        if (!member || !member->IsAlive() || member->IsBeingTeleported() || !player.InSamePhase(member) ||
+            !player.IsWithinDistInMap(member, use->GetMaxRange(true, &player)) || !player.IsWithinLOSInMap(member))
+            continue;
+
+        int const memberPriority = ResurrectionRolePriority(*member);
+        if (memberPriority <= priority)
+            continue;
+
+        if (std::ranges::any_of(member->GetAuraEffectsByType(SPELL_AURA_DUMMY), [](AuraEffect const* aura)
+            {
+                SpellInfo const* spell = aura->GetSpellInfo();
+                return spell->SpellVisual[0] == SoulstoneVisual && spell->SpellIconID == SoulstoneIcon;
+            }))
+            continue;
+
+        target = member;
+        priority = memberPriority;
+    }
+
+    if (!target)
+        return false;
+
+    if (Item* stone = player.GetItemByEntry(entry))
+    {
+        if (player.CanUseItem(stone) != EQUIP_ERR_OK || player.GetGlobalCooldownMgr().HasGlobalCooldown(use))
+            return false;
+
+        SpellCastTargets targets;
+        targets.SetUnitTarget(target);
+        player.CastItemUseSpell(stone, targets, 0, 0);
+        return true;
+    }
+
+    return ReadySpell(player, CreateSoulstone) && EnsureSpellReagents(player, *create) &&
+           player.CastSpell(&player, create, false) == SPELL_CAST_OK;
+}
+
+bool ResurrectNearbyParty(Player& player, bool battle)
+{
+    if (battle && player.getClass() != CLASS_DRUID)
+        return false;
+
+    if (battle)
+        if (Spell const* cast = player.GetCurrentSpell(CURRENT_GENERIC_SPELL);
+            cast && sSpellMgr->GetFirstSpellInChain(cast->GetSpellInfo()->Id) == Rebirth)
+            return true;
+
     uint32 first;
     switch (player.getClass())
     {
         case CLASS_PRIEST: first = 2006; break;
         case CLASS_PALADIN: first = 7328; break;
         case CLASS_SHAMAN: first = 2008; break;
-        case CLASS_DRUID: first = 50769; break;
+        case CLASS_DRUID: first = battle ? Rebirth : 50769; break;
         default: return false;
     }
 
     Group const* group = player.GetGroup();
     SpellInfo const* spell = group ? ReadySpell(player, first) : nullptr;
-    if (!spell || player.IsInCombat() || player.IsNonMeleeSpellCast(false) ||
+    if (!spell || player.IsNonMeleeSpellCast(false) || NearbyPartyInCombat(player) != battle ||
+        (battle && !player.getAttackers().empty() && ResurrectionRolePriority(player) == 1) ||
         int32(player.GetPower(POWER_MANA)) < spell->CalcPowerCost(&player, spell->GetSchoolMask()))
         return false;
 
-    for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
-        if (Player const* member = ref->GetSource(); member && member->IsInCombat() && player.IsInMap(member))
-            return false;
-
+    Player* target = nullptr;
+    int priority = -1;
     for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
     {
         Player* member = ref->GetSource();
-        if (!member || !member->isDead() || member->isResurrectRequested() || member->IsBeingTeleported())
+        if (!member || !member->isDead() || member->isResurrectRequested() || member->IsBeingTeleported() ||
+            !player.InSamePhase(member))
             continue;
 
         Corpse* corpse = member->GetCorpse();
         WorldObject const* body = corpse ? static_cast<WorldObject const*>(corpse) : member;
         if (!player.IsWithinDistInMap(body, spell->GetMaxRange(true, &player)) || !player.IsWithinLOSInMap(body))
+            continue;
+
+        int const memberPriority = battle ? ResurrectionRolePriority(*member) : 0;
+        if (memberPriority <= priority)
             continue;
 
         bool alreadyCasting = false;
@@ -3208,30 +3341,38 @@ bool ResurrectNearbyParty(Player& player)
         if (alreadyCasting)
             continue;
 
-        if (player.getClass() == CLASS_DRUID)
-            for (uint32 form : DruidCombatForms)
-                if (player.HasAura(form, player.GetGUID()))
-                {
-                    player.RemoveAurasDueToSpell(form, player.GetGUID());
-                    return true;
-                }
-
-        MotionMaster* motion = player.GetMotionMaster();
-        if (motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == FOLLOW_MOTION_TYPE)
-            motion->MovementExpiredOnSlot(MOTION_SLOT_ACTIVE);
-
-        player.StopMoving();
-        player.SetStandState(UNIT_STAND_STATE_STAND);
-        SpellCastTargets targets;
-        if (corpse)
-            targets.SetCorpseTarget(corpse);
-        else
-            targets.SetUnitTarget(member);
-
-        return player.CastSpell(targets, spell, nullptr) == SPELL_CAST_OK;
+        target = member;
+        priority = memberPriority;
+        if (!battle)
+            break;
     }
 
-    return false;
+    if (!target || (battle && !EnsureSpellReagents(player, *spell)))
+        return false;
+
+    if (player.getClass() == CLASS_DRUID &&
+        (!battle || spell->CheckShapeshift(player.GetShapeshiftForm()) != SPELL_CAST_OK))
+        for (uint32 form : DruidCombatForms)
+            if (player.HasAura(form, player.GetGUID()))
+            {
+                player.RemoveAurasDueToSpell(form, player.GetGUID());
+                return true;
+            }
+
+    MotionMaster* motion = player.GetMotionMaster();
+    if (motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == FOLLOW_MOTION_TYPE ||
+        motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == CHASE_MOTION_TYPE)
+        motion->MovementExpiredOnSlot(MOTION_SLOT_ACTIVE);
+
+    player.StopMoving();
+    player.SetStandState(UNIT_STAND_STATE_STAND);
+    SpellCastTargets targets;
+    if (Corpse* corpse = target->GetCorpse())
+        targets.SetCorpseTarget(corpse);
+    else
+        targets.SetUnitTarget(target);
+
+    return player.CastSpell(targets, spell, nullptr) == SPELL_CAST_OK;
 }
 
 ObjectGuid SelectCombatTarget(Player& player, Player& owner, BotTalentBuild const& build)
@@ -3265,6 +3406,7 @@ struct GroundHazard
     Position Start;
     Position End;
     float Radius;
+    ObjectGuid MovingSource{};
 
     float Clearance(Position const& point) const
     {
@@ -3286,17 +3428,18 @@ struct EncounterPlan
     std::vector<GroundHazard> Hazards;
     Unit* Target = nullptr;
     Unit* ActionTarget = nullptr;
-    Unit* InterruptTarget = nullptr;
+    std::vector<Unit*> InterruptTargets;
     bool Taunt = false;
     bool Hold = false;
+    bool PrioritizeInterrupts = false;
     uint32 PrioritySpell = 0;
     Creature* SpellClickTarget = nullptr;
     std::optional<Position> MoveTo;
 };
 
-void AddCircle(std::vector<GroundHazard>& hazards, Position const& position, float radius)
+void AddCircle(std::vector<GroundHazard>& hazards, Position const& position, float radius, ObjectGuid source = {})
 {
-    hazards.push_back({ position, position, radius + 1.0f });
+    hazards.push_back({ position, position, radius + 1.0f, source });
 }
 
 void AddTelegraph(std::vector<GroundHazard>& hazards, Creature& caster, Spell const& cast)
@@ -3339,7 +3482,7 @@ void AddTelegraph(std::vector<GroundHazard>& hazards, Creature& caster, Spell co
             }
 
             if (center)
-                AddCircle(hazards, *center, radius);
+                AddCircle(hazards, *center, radius, center == &caster ? caster.GetGUID() : ObjectGuid::Empty);
 
             break;
         }
@@ -3383,11 +3526,12 @@ float HazardClearance(Position const& position, std::vector<GroundHazard> const&
     return clearance;
 }
 
-std::optional<Position> EscapeHazards(Player& player, std::vector<GroundHazard> const& hazards)
+std::optional<Position> EscapeHazards(Player& player, std::vector<GroundHazard> const& hazards,
+    float margin = 0.0f)
 {
     Position const& origin = player.GetPosition();
     float const current = HazardClearance(origin, hazards);
-    float bestScore = current < 0.0f ? current : 0.0f;
+    float bestScore = std::min(current - margin, 0.0f);
     std::optional<Position> best;
     for (float distance : { 5.0f, 10.0f, 16.0f, 24.0f, 32.0f })
     {
@@ -3399,7 +3543,7 @@ std::optional<Position> EscapeHazards(Player& player, std::vector<GroundHazard> 
             if (travelled < 2.0f || std::abs(candidate.GetPositionZ() - origin.GetPositionZ()) > 3.0f)
                 continue;
 
-            float const clearance = HazardClearance(candidate, hazards);
+            float const clearance = HazardClearance(candidate, hazards) - margin;
             Position const midpoint((origin.GetPositionX() + candidate.GetPositionX()) * 0.5f,
                 (origin.GetPositionY() + candidate.GetPositionY()) * 0.5f,
                 (origin.GetPositionZ() + candidate.GetPositionZ()) * 0.5f);
@@ -3696,31 +3840,84 @@ bool IsCastingEncounterSpell(Unit const& caster, uint32 spellId)
     return false;
 }
 
-bool TryEncounterInterrupt(Player& player, Unit& target)
+bool TryEncounterInterrupt(Player& player, Unit& target, bool priority)
 {
-    if (!CanKick(target) || player.IsNonMeleeSpellCast(false, false, true))
+    if (!CanKick(target))
         return false;
+
+    if (player.getClass() == CLASS_WARLOCK)
+    {
+        Pet* pet = player.GetPet();
+        if (!pet || !pet->IsAlive() || pet->IsNonMeleeSpellCast(false))
+            return false;
+
+        for (uint32 id : { 19647u, 19244u }) // Spell Lock ranks, highest first.
+        {
+            SpellInfo const* spell = sSpellMgr->GetSpellInfo(id);
+            if (!spell || !pet->HasSpell(id) || pet->HasSpellCooldown(id) ||
+                !pet->IsWithinDistInMap(&target, spell->GetMaxRange(false, pet)) || !pet->IsWithinLOSInMap(&target))
+                continue;
+
+            ObjectGuid const guid = pet->GetGUID();
+            if (pet->CastSpell(&target, spell, false) != SPELL_CAST_OK)
+                return false;
+
+            if (Pet* active = player.GetPet(); active && active->GetGUID() == guid)
+                active->AddSpellCooldown(id, 0, 0);
+
+            return true;
+        }
+
+        return false;
+    }
+
+    bool const busy = player.IsNonMeleeSpellCast(false, false, true);
+    if (busy)
+    {
+        Spell const* cast = player.GetCurrentSpell(CURRENT_GENERIC_SPELL);
+        if (!cast)
+            cast = player.GetCurrentSpell(CURRENT_CHANNELED_SPELL);
+
+        if (!priority || !cast || cast->GetSpellInfo()->IsPositive())
+            return false;
+    }
+
+    auto interrupt = [&](uint32 first)
+    {
+        if (!busy)
+            return TryCombatSpell(player, target, first);
+
+        SpellInfo const* spell = ReadySpell(player, first);
+        if (!spell || !player.IsWithinDistInMap(&target, spell->GetMaxRange(false, &player)) ||
+            !player.IsWithinLOSInMap(&target) ||
+            (spell->PowerType < uint32(MAX_POWERS) && spell->PowerType != POWER_RUNE &&
+             int32(player.GetPower(Powers(spell->PowerType))) < spell->CalcPowerCost(&player, spell->GetSchoolMask())))
+            return false;
+
+        player.InterruptNonMeleeSpells(false);
+        return player.CastSpell(&target, spell, false) == SPELL_CAST_OK;
+    };
 
     switch (player.getClass())
     {
         case CLASS_WARRIOR:
-            return TryCombatSpell(player, target, Pummel) || TryCombatSpell(player, target, ShieldBash);
+            return (player.GetShapeshiftForm() == FORM_BERSERKERSTANCE && interrupt(Pummel)) || interrupt(ShieldBash);
         case CLASS_PALADIN:
-            return TryCombatSpell(player, target, 31935) || TryCombatSpell(player, target, 853);
+            return interrupt(31935) || interrupt(853);
         case CLASS_DEATH_KNIGHT:
-            return TryCombatSpell(player, target, MindFreeze) || TryCombatSpell(player, target, Strangulate);
+            return interrupt(MindFreeze) || interrupt(Strangulate);
         case CLASS_ROGUE:
-            return TryCombatSpell(player, target, Kick);
+            return interrupt(Kick);
         case CLASS_SHAMAN:
-            return TryCombatSpell(player, target, WindShear);
+            return interrupt(WindShear);
         case CLASS_MAGE:
-            return TryCombatSpell(player, target, 2139);
+            return interrupt(2139);
         case CLASS_PRIEST:
-            return TryCombatSpell(player, target, 15487);
+            return interrupt(15487);
         case CLASS_HUNTER:
-            return TryCombatSpell(player, target, SilencingShot);
+            return interrupt(SilencingShot);
         case CLASS_DRUID:
-            return TryCombatSpell(player, target, 16979) || TryCombatSpell(player, target, Bash);
+            return interrupt(16979) || interrupt(Bash);
         default:
             return false;
     }
@@ -3803,7 +4000,7 @@ void PlanJaraxxus(Player& player, Player& owner, BotTalentBuild const& build, En
     }
 
     if (IsCastingEncounterSpell(*boss, 66532))
-        plan.InterruptTarget = boss;
+        plan.InterruptTargets.push_back(boss);
 
     if (HasEncounterAura(*boss, NetherPower))
     {
@@ -3851,7 +4048,64 @@ constexpr std::array ChampionHealers{ 34469u, 34465u, 34466u, 34470u, 34459u, 34
 
 bool IsControlledChampion(Unit const& champion)
 {
-    return champion.HasConfuseAura() || champion.HasFearAura() || champion.HasAura(33786);
+    return champion.HasBreakableByDamageCrowdControlAura() || champion.HasConfuseAura() ||
+           champion.HasFearAura() || champion.HasAura(33786);
+}
+
+bool IsChampionHealing(Unit const& champion)
+{
+    if (!CanKick(champion))
+        return false;
+
+    for (CurrentSpellTypes type : { CURRENT_GENERIC_SPELL, CURRENT_CHANNELED_SPELL })
+        if (Spell const* cast = champion.GetCurrentSpell(type))
+        {
+            SpellInfo const* spell = cast->GetSpellInfo();
+            if (spell->HasEffect(SPELL_EFFECT_HEAL) || spell->HasEffect(SPELL_EFFECT_HEAL_PCT) ||
+                spell->HasAura(SPELL_AURA_PERIODIC_HEAL))
+                return true;
+        }
+
+    return false;
+}
+
+void PlanChampionTank(Player& player, Player& owner, std::vector<Unit*> const& champions, EncounterPlan& plan)
+{
+    std::vector<GroundHazard> fixedHazards;
+    for (GroundHazard const& hazard : plan.Hazards)
+        if (!hazard.MovingSource)
+            fixedHazards.push_back(hazard);
+
+    Unit* held = nullptr;
+    Unit* rescue = nullptr;
+    for (Unit* champion : champions)
+    {
+        if (IsControlledChampion(*champion))
+            continue;
+
+        if (champion->GetVictim() == &player)
+        {
+            if (!held)
+                held = champion;
+
+            if (HazardClearance(*champion, fixedHazards) < 0.0f)
+            {
+                float const margin = std::max(5.0f, player.GetCombatReach() + champion->GetCombatReach() + 3.0f);
+                if (HazardClearance(player, plan.Hazards) < margin)
+                    plan.MoveTo = EscapeHazards(player, plan.Hazards, margin);
+
+                plan.Hold = true;
+                return;
+            }
+        }
+        else if (!rescue)
+            if (Player const* victim = AllyUnderAttack(player, owner, *champion);
+                victim && (PartyRole(*victim) & lfg::PLAYER_ROLE_HEALER))
+                rescue = champion;
+    }
+
+    plan.Target = rescue ? rescue : held ? held : champions.front();
+    plan.Taunt = plan.Target->GetVictim() != &player;
 }
 
 void PlanFactionChampions(Player& player, Player& owner, BotTalentBuild const& build, EncounterPlan& plan)
@@ -3859,33 +4113,38 @@ void PlanFactionChampions(Player& player, Player& owner, BotTalentBuild const& b
     std::vector<Unit*> champions;
     auto visit = [&](Unit& target)
     {
-        if (target.GetEntry() >= 34441 && target.GetEntry() <= 34475 &&
-            player.IsWithinDistInMap(&target, CombatAssistRange) &&
-            std::ranges::find(champions, &target) == champions.end())
-            champions.push_back(&target);
+        if (target.GetEntry() < 34441 || target.GetEntry() > 34475 ||
+            !player.IsWithinDistInMap(&target, CombatAssistRange) ||
+            std::ranges::find(champions, &target) != champions.end())
+            return;
+
+        if (HasEncounterAura(target, 65947)) // Bladestorm follows the warrior.
+            AddCircle(plan.Hazards, target, 8.0f, target.GetGUID());
+
+        if (HasEncounterAura(target, 65816)) // Hellfire ticks from the warlock.
+            AddCircle(plan.Hazards, target, 10.0f, target.GetGUID());
+
+        champions.push_back(&target);
     };
-    VisitOpponents(player, player, visit);
-    VisitOpponents(player, owner, visit);
+    VisitOpponents(player, player, visit, true);
+    VisitOpponents(player, owner, visit, true);
     if (Group const* group = player.GetGroup())
         for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
             if (Player const* member = ref->GetSource(); member && member != &player && member != &owner)
-                VisitOpponents(player, *member, visit);
+                VisitOpponents(player, *member, visit, true);
 
     auto score = [](Unit const* champion)
     {
         bool const healer = std::ranges::find(ChampionHealers, champion->GetEntry()) != ChampionHealers.end();
-        return std::tuple(IsControlledChampion(*champion), champion->GetHealthPct() > 20.0f, !healer,
-            champion->GetHealthPct(),
+        return std::tuple(IsControlledChampion(*champion), !healer, champion->GetHealthPct(),
             champion->GetGUID().GetRawValue());
     };
     std::ranges::sort(champions, {}, score);
     for (Unit* champion : champions)
-        if (Spell const* cast = champion->GetCurrentSpell(CURRENT_GENERIC_SPELL); cast && CanKick(*champion) &&
-            cast->GetSpellInfo()->HasEffect(SPELL_EFFECT_HEAL))
-        {
-            plan.InterruptTarget = champion;
-            break;
-        }
+        if (IsChampionHealing(*champion))
+            plan.InterruptTargets.push_back(champion);
+
+    plan.PrioritizeInterrupts = true;
 
     if (build.Role == BotRole::Healer || champions.empty())
         return;
@@ -3896,7 +4155,16 @@ void PlanFactionChampions(Player& player, Player& owner, BotTalentBuild const& b
         return;
     }
 
+    if (build.Role == BotRole::Tank)
+    {
+        PlanChampionTank(player, owner, champions, plan);
+        return;
+    }
+
     plan.Target = champions.front();
+    if (std::ranges::any_of(champions, [](Unit const* champion) { return IsControlledChampion(*champion); }))
+        return;
+
     uint32 control = 0;
     switch (player.getClass())
     {
@@ -3945,9 +4213,9 @@ void PlanTwinValkyr(Player& player, Player& owner, BotTalentBuild const& build, 
     bool const lightPact = IsCastingEncounterSpell(*light, 65876) || HasEncounterAura(*light, 65858);
     bool const darkPact = IsCastingEncounterSpell(*dark, 65875) || HasEncounterAura(*dark, 65874);
     if (lightPact && !HasEncounterAura(*light, 65858))
-        plan.InterruptTarget = light;
+        plan.InterruptTargets.push_back(light);
     else if (darkPact && !HasEncounterAura(*dark, 65874))
-        plan.InterruptTarget = dark;
+        plan.InterruptTargets.push_back(dark);
 
     if (build.Role == BotRole::Tank)
         PlanRaidTanks(player, owner, plan, light, { dark });
@@ -4019,7 +4287,7 @@ void PlanAnubarak(Player& player, Player& owner, BotTalentBuild const& build, En
                 {
                     adds.push_back(creature);
                     if (IsCastingEncounterSpell(*creature, ShadowStrike))
-                        plan.InterruptTarget = creature;
+                        plan.InterruptTargets.push_back(creature);
                 }
                 break;
         }
@@ -4144,7 +4412,10 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
         Unit* actionTarget = plan.ActionTarget ? plan.ActionTarget : plan.Target;
         state.Encounter.Pause =
             (plan.SpellClickTarget && plan.SpellClickTarget->HandleSpellClick(&player)) ||
-            (plan.InterruptTarget && TryEncounterInterrupt(player, *plan.InterruptTarget)) ||
+            std::ranges::any_of(plan.InterruptTargets, [&](Unit* target)
+            {
+                return TryEncounterInterrupt(player, *target, plan.PrioritizeInterrupts);
+            }) ||
             (plan.Taunt && plan.Target && TauntAssignedTarget(player, *plan.Target)) ||
             (plan.PrioritySpell && actionTarget && !player.IsNonMeleeSpellCast(false, false, true) &&
              TryCombatSpell(player, *actionTarget, plan.PrioritySpell));

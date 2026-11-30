@@ -35,7 +35,10 @@ uint32 GetRefreshmentSpell(Player const& player, bool drink);
 bool UpdateClassMode(Player& player, BotTalentBuild const& build, bool fighting, bool initializing = false);
 bool PrepareForCombat(Player& player, BotTalentBuild const& build);
 bool PrepareHunterPet(Player& player, uint32& entry);
-bool ResurrectNearbyParty(Player& player);
+bool ResurrectNearbyParty(Player& player, bool battle = false);
+bool TryBattleSelfResurrection(Player& player);
+void RestockReincarnation(Player& player);
+bool PrepareSoulstone(Player& player);
 ObjectGuid SelectCombatTarget(Player& player, Player& owner, BotTalentBuild const& build);
 BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBuild const& build,
     BotCombatState& state, TimePoint now);

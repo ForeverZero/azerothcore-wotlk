@@ -834,6 +834,7 @@ bool InitBot(Player& bot, uint8 level, BotTalentBuild const& build)
     }
 
     RestockBotRanged(bot, build);
+    PlayerBots::RestockReincarnation(bot);
 
     if (bot.IsSitState())
         bot.SetStandState(UNIT_STAND_STATE_STAND);
@@ -1064,8 +1065,12 @@ void UpdateBotFollowing(PlayerBot& bot, Player& player, Player& owner, TimePoint
         }
 
         bot.NextBuffCheck = now + Milliseconds{1500};
+        if (bot.Build->Class == CLASS_SHAMAN)
+            PlayerBots::RestockReincarnation(player);
+
         if ((bot.Build->Class == CLASS_HUNTER && PlayerBots::PrepareHunterPet(player, bot.HunterPetEntry)) ||
-            PlayerBots::PrepareForCombat(player, *bot.Build) || PlayerBots::BuffNearbyParty(player))
+            PlayerBots::PrepareSoulstone(player) || PlayerBots::PrepareForCombat(player, *bot.Build) ||
+            PlayerBots::BuffNearbyParty(player))
             return;
     }
 
@@ -1105,10 +1110,16 @@ void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now
         return;
     }
 
-    if (player.isDead() && player.isResurrectRequested() && !player.IsBeingTeleported())
+    if (player.isDead() && !player.IsBeingTeleported())
     {
-        player.ResurectUsingRequestData();
-        return;
+        if (player.isResurrectRequested())
+        {
+            player.ResurectUsingRequestData();
+            return;
+        }
+
+        if (PlayerBots::TryBattleSelfResurrection(player))
+            return;
     }
 
     if (owner && owner->GetGroup() && player.GetGroup() == owner->GetGroup() && player.GetMap() != owner->GetMap())
@@ -1152,6 +1163,8 @@ void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now
         }
 
         target = encounter.Target ? encounter.Target : PlayerBots::SelectCombatTarget(player, *owner, *bot.Build);
+        if (!bot.FoodSpell && !bot.DrinkSpell && PlayerBots::ResurrectNearbyParty(player, true))
+            return;
     }
 
     if (!target)
