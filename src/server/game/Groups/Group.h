@@ -344,6 +344,7 @@ public:
     DataMap CustomData;
 
 protected:
+    void RegisterLootRoll(Roll* roll, WorldObject& lootedObject);
     void _homebindIfInstance(Player* player);
     void _cancelHomebindIfInstance(Player* player);
 

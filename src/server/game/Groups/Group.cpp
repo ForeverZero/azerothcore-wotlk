@@ -1152,6 +1152,37 @@ bool CanRollOnItem(LootItem const& item, Player const* player, Loot* loot)
     return true;
 }
 
+static void AddLootRollVoter(Roll& roll, LootItem const& item, Player const& player, Loot* loot)
+{
+    ++roll.totalPlayersRolling;
+    bool const pass = player.GetPassOnGroupLoot() || !CanRollOnItem(item, &player, loot);
+    if (pass)
+        ++roll.totalPass;
+
+    roll.playerVote[player.GetGUID()] = pass ? PASS : NOT_EMITED_YET;
+}
+
+void Group::RegisterLootRoll(Roll* roll, WorldObject& lootedObject)
+{
+    RollId.push_back(roll);
+    if (roll->totalPass == roll->totalPlayersRolling)
+    {
+        CountTheRoll(RollId.end() - 1);
+        return;
+    }
+
+    if (Creature* creature = lootedObject.ToCreature())
+    {
+        creature->m_groupLootTimer = 60000;
+        creature->lootingGroupLowGUID = GetGUID().GetCounter();
+    }
+    else if (GameObject* go = lootedObject.ToGameObject())
+    {
+        go->m_groupLootTimer = 60000;
+        go->lootingGroupLowGUID = GetGUID().GetCounter();
+    }
+}
+
 void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
 {
     std::vector<LootItem>::iterator i;
@@ -1187,18 +1218,7 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
                     canLoot = pLootedObject->HasAllowedLooter(member->GetGUID());
 
                 if (canLoot)
-                {
-                    r->totalPlayersRolling++;
-
-                    RollVote vote = member->GetPassOnGroupLoot() ? PASS : NOT_EMITED_YET;
-                    if (!CanRollOnItem(*i, member, loot))
-                    {
-                        vote = PASS;
-                        ++r->totalPass;
-                    }
-
-                    r->playerVote[member->GetGUID()] = vote;
-                }
+                AddLootRollVoter(*r, *i, *member, loot);
             }
 
             if (r->totalPlayersRolling > 0)
@@ -1224,25 +1244,10 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
                     }
                 }
 
-                if (r->totalPass == r->totalPlayersRolling)
-                    delete r;
-                else
-                {
+                if (r->totalPass != r->totalPlayersRolling)
                     SendLootStartRoll(60000, pLootedObject->GetMapId(), *r);
 
-                    RollId.push_back(r);
-
-                    if (Creature* creature = pLootedObject->ToCreature())
-                    {
-                        creature->m_groupLootTimer = 60000;
-                        creature->lootingGroupLowGUID = GetGUID().GetCounter();
-                    }
-                    else if (GameObject* go = pLootedObject->ToGameObject())
-                    {
-                        go->m_groupLootTimer = 60000;
-                        go->lootingGroupLowGUID = GetGUID().GetCounter();
-                    }
-                }
+                RegisterLootRoll(r, *pLootedObject);
             }
             else
                 delete r;
@@ -1277,17 +1282,7 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
                 canLoot = pLootedObject->HasAllowedLooter(member->GetGUID());
 
             if (canLoot)
-            {
-                r->totalPlayersRolling++;
-
-                RollVote vote = NOT_EMITED_YET;
-                if (!CanRollOnItem(*i, member, loot))
-                {
-                    vote = PASS;
-                    ++r->totalPass;
-                }
-                r->playerVote[member->GetGUID()] = vote;
-            }
+                AddLootRollVoter(*r, *i, *member, loot);
         }
 
         if (r->totalPlayersRolling > 0)
@@ -1297,20 +1292,14 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
 
             loot->quest_items[itemSlot - loot->items.size()].is_blocked = true;
 
-            SendLootStartRoll(60000, pLootedObject->GetMapId(), *r);
+            for (auto const& [guid, vote] : r->playerVote)
+                if (vote == PASS)
+                    SendLootRoll(newitemGUID, guid, 128, ROLL_PASS, *r, true);
 
-            RollId.push_back(r);
+            if (r->totalPass != r->totalPlayersRolling)
+                SendLootStartRoll(60000, pLootedObject->GetMapId(), *r);
 
-            if (Creature* creature = pLootedObject->ToCreature())
-            {
-                creature->m_groupLootTimer = 60000;
-                creature->lootingGroupLowGUID = GetGUID().GetCounter();
-            }
-            else if (GameObject* go = pLootedObject->ToGameObject())
-            {
-                go->m_groupLootTimer = 60000;
-                go->lootingGroupLowGUID = GetGUID().GetCounter();
-            }
+            RegisterLootRoll(r, *pLootedObject);
         }
         else
             delete r;
@@ -1345,18 +1334,7 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
                     canLoot = lootedObject->HasAllowedLooter(playerToRoll->GetGUID());
 
                 if (canLoot)
-                {
-                    r->totalPlayersRolling++;
-
-                    RollVote vote = playerToRoll->GetPassOnGroupLoot() ? PASS : NOT_EMITED_YET;
-                    if (!CanRollOnItem(*i, playerToRoll, loot))
-                    {
-                        vote = PASS;
-                        r->totalPass++; // Can't broadcast the pass now. need to wait until all rolling players are known
-                    }
-
-                    r->playerVote[playerToRoll->GetGUID()] = vote;
-                }
+                AddLootRollVoter(*r, *i, *playerToRoll, loot);
             }
 
             if (r->totalPlayersRolling > 0)
@@ -1384,18 +1362,7 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
                         SendLootStartRollToPlayer(60000, lootedObject->GetMapId(), p, p->CanRollForItemInLFG(item, lootedObject) == EQUIP_ERR_OK, *r);
                 }
 
-                RollId.push_back(r);
-
-                if (Creature* creature = lootedObject->ToCreature())
-                {
-                    creature->m_groupLootTimer = 60000;
-                    creature->lootingGroupLowGUID = GetGUID().GetCounter();
-                }
-                else if (GameObject* go = lootedObject->ToGameObject())
-                {
-                    go->m_groupLootTimer = 60000;
-                    go->lootingGroupLowGUID = GetGUID().GetCounter();
-                }
+                RegisterLootRoll(r, *lootedObject);
             }
             else
                 delete r;
@@ -1420,18 +1387,7 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
                 continue;
 
             if (playerToRoll->IsAtGroupRewardDistance(lootedObject))
-            {
-                r->totalPlayersRolling++;
-
-                RollVote vote = playerToRoll->GetPassOnGroupLoot() ? PASS : NOT_EMITED_YET;
-                if (!CanRollOnItem(*i, playerToRoll, loot))
-                {
-                    vote = PASS;
-                    r->totalPass++; // Can't broadcast the pass now. need to wait until all rolling players are known
-                }
-
-                r->playerVote[playerToRoll->GetGUID()] = vote;
-            }
+                AddLootRollVoter(*r, *i, *playerToRoll, loot);
         }
 
         if (r->totalPlayersRolling > 0)
@@ -1454,18 +1410,7 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
                     SendLootStartRollToPlayer(60000, lootedObject->GetMapId(), p, p->CanRollForItemInLFG(item, lootedObject) == EQUIP_ERR_OK, *r);
             }
 
-            RollId.push_back(r);
-
-            if (Creature* creature = lootedObject->ToCreature())
-            {
-                creature->m_groupLootTimer = 60000;
-                creature->lootingGroupLowGUID = GetGUID().GetCounter();
-            }
-            else if (GameObject* go = lootedObject->ToGameObject())
-            {
-                go->m_groupLootTimer = 60000;
-                go->lootingGroupLowGUID = GetGUID().GetCounter();
-            }
+            RegisterLootRoll(r, *lootedObject);
         }
         else
             delete r;
@@ -1537,12 +1482,11 @@ bool Group::CountRollVote(ObjectGuid playerGUID, ObjectGuid Guid, uint8 Choice)
     // this condition means that player joins to the party after roll begins
     // Xinef: if choice == MAX_ROLL_TYPE, player was removed from the map in removefromgroup
     // Xinef: itr can be invalid as it is not used below
-    if (Choice < MAX_ROLL_TYPE && itr == roll->playerVote.end())
+    if (Choice < MAX_ROLL_TYPE && (itr == roll->playerVote.end() || itr->second != NOT_EMITED_YET))
         return false;
 
-    if (roll->getLoot())
-        if (roll->getLoot()->items.empty())
-            return false;
+    if (Loot const* loot = roll->getLoot(); loot && loot->items.empty() && loot->quest_items.empty())
+        return false;
 
     switch (Choice)
     {

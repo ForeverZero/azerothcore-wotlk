@@ -138,6 +138,13 @@ void Player::Update(uint32 p_time)
 
         UpdateEnchantTime(p_time);
 
+        if (duel)
+        {
+            time_t const now = GameTime::GetGameTime().count();
+            UpdateDuelFlag(now);
+            CheckDuelDistance(now);
+        }
+
         Unit const* victim = GetVictim();
         if (IsAlive() && victim && IsInMap(victim) && IsWithinMeleeRange(victim) && IsValidAttackTarget(victim))
         {

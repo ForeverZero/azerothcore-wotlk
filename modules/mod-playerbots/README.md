@@ -131,6 +131,10 @@ Shield, Riptide, direct or chain healing, and dispels. Shamans maintain useful t
 Out of combat, priests, paladins, shamans, and druids with a learned resurrection spell can resurrect
 nearby party members. Players accept the normal resurrection prompt, while bots accept it automatically.
 
+Bots automatically pass on group loot rolls, including Dungeon Finder and quest item rolls.
+Bots accept duel challenges and wait for the normal countdown before attacking their opponent.
+They stop fighting the opponent when the duel ends and resume their normal party behavior.
+
 A bot goes offline when it is removed from the group. All bots you created go offline when you log out, leave your
 group, or the group disbands. The characters and their group memberships are held in memory.
 

@@ -35,6 +35,7 @@
 #include "MoveSpline.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
+#include "Opcodes.h"
 #include "Player.h"
 #include "PlayerBotEquipment.h"
 #include "PlayerBotSupport.h"
@@ -50,6 +51,7 @@
 #include "TC9Sidecar.h"
 #include "Trainer.h"
 #include "UnitScript.h"
+#include "WorldPacket.h"
 #include "WorldScript.h"
 #include "WorldSession.h"
 #include <algorithm>
@@ -102,7 +104,8 @@ constexpr ClassName ClassNames[] =
 enum class BotState
 {
     Follow,
-    Combat
+    Combat,
+    Duel
 };
 
 constexpr float MinFollowTriggerDistance = 8.0f;
@@ -380,6 +383,7 @@ bool AddBot(ChatHandler& handler, ClassName const* requestedClass, BotRole role)
     }
 
     bot->SetPhaseMask(owner->GetPhaseMask(), false);
+    bot->SetPassOnGroupLoot(true);
     bot->GetMotionMaster()->Initialize();
     session->SetPlayer(bot.get());
     ObjectAccessor::AddObject(bot.get());
@@ -1059,6 +1063,30 @@ void UpdateBotFollowing(PlayerBot& bot, Player& player, Player& owner, TimePoint
 
 void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now)
 {
+    if (player.duel && player.duel->State != DUEL_STATE_COMPLETED)
+    {
+        if (bot.State != BotState::Duel)
+        {
+            StopBotRest(bot, player);
+            LeaveBotCombat(bot, player);
+            player.InterruptNonMeleeSpells(false);
+            bot.State = BotState::Duel;
+        }
+
+        if (player.duel && player.duel->State == DUEL_STATE_IN_PROGRESS && player.IsAlive() &&
+            !player.IsBeingTeleported())
+        {
+            ObjectGuid const opponent = player.duel->Opponent->GetGUID();
+            if (!UpdateBotMode(bot, player, now, true))
+                PlayerBots::UpdateCombat(player, player, *bot.Build, opponent, bot.CombatState, now);
+        }
+
+        return;
+    }
+
+    if (bot.State == BotState::Duel)
+        LeaveBotCombat(bot, player);
+
     if (owner && owner->IsBeingTeleportedFar())
     {
         StopBotRest(bot, player);
@@ -1315,7 +1343,30 @@ class PlayerBotsOwnerEvents final : public PlayerScript
 {
 public:
     PlayerBotsOwnerEvents() : PlayerScript("PlayerBotsOwnerEvents",
-        { PLAYERHOOK_ON_BEFORE_LOGOUT, PLAYERHOOK_CAN_JOIN_LFG }) { }
+        { PLAYERHOOK_ON_BEFORE_LOGOUT, PLAYERHOOK_CAN_JOIN_LFG,
+          PLAYERHOOK_ON_DUEL_REQUEST, PLAYERHOOK_ON_DUEL_END }) { }
+
+    void OnPlayerDuelRequest(Player* target, Player*) override
+    {
+        if (!IsRegisteredBot(*target))
+            return;
+
+        WorldPacket response(CMSG_DUEL_ACCEPTED, 8);
+        response << target->GetGuidValue(PLAYER_DUEL_ARBITER);
+        target->GetSession()->HandleDuelAcceptedOpcode(response);
+    }
+
+    void OnPlayerDuelEnd(Player* winner, Player* loser, DuelCompleteType) override
+    {
+        for (Player* player : { winner, loser })
+            if (IsRegisteredBot(*player) && player->GetUInt32Value(PLAYER_DUEL_TEAM))
+            {
+                StopBotMovement(*player);
+                player->InterruptNonMeleeSpells(true);
+                PlayerBots::StopCombatPet(*player);
+                player->AttackStop();
+            }
+    }
 
     void OnPlayerBeforeLogout(Player* player) override
     {
@@ -1565,7 +1616,7 @@ public:
             Player const* owner = ObjectAccessor::FindPlayer(ownerGuid);
             for (PlayerBot const& bot : party.Members)
             {
-                if (!maintenance && bot.State != BotState::Combat)
+                if (!maintenance && bot.State == BotState::Follow)
                     continue;
 
                 Player const* player = bot.Session->GetPlayer();
@@ -1573,7 +1624,8 @@ public:
                     continue;
 
                 std::optional<uint8> initLevel;
-                if (maintenance && owner && player->IsAlive() && player->GetLevel() != owner->GetLevel())
+                if (maintenance && !player->duel && owner && player->IsAlive() &&
+                    player->GetLevel() != owner->GetLevel())
                     initLevel = owner->GetLevel();
 
                 updates.push_back({ ownerGuid, player->GetGUID(), initLevel });

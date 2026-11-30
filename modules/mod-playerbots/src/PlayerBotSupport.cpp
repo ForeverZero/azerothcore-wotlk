@@ -122,6 +122,16 @@ uint32 HighestKnownRank(Player const& caster, uint32 first)
     return best;
 }
 
+bool HasActiveDuel(Player const& player)
+{
+    return player.duel && player.duel->State == DUEL_STATE_IN_PROGRESS;
+}
+
+bool IsDuelOpponent(Player const& player, Unit const& target)
+{
+    return HasActiveDuel(player) && target.GetAffectingPlayer() == player.duel->Opponent;
+}
+
 bool CanAttack(Player const& player, Unit const& target)
 {
     if (!CombatManager::CanBeginCombat(&player, &target) || !player.IsValidAttackTarget(&target) ||
@@ -141,7 +151,7 @@ void VisitOpponents(Player const& player, Player const& fighter, Visitor&& visit
     auto consider = [&](CombatReference const* reference)
     {
         Unit* target = reference->GetOther(&fighter);
-        if (!reference->IsSuppressedFor(&fighter) && CanAttack(player, *target))
+        if (!reference->IsSuppressedFor(&fighter) && !IsDuelOpponent(fighter, *target) && CanAttack(player, *target))
             visit(*target);
     };
 
@@ -369,12 +379,16 @@ bool PrepareProtectionPaladin(Player& player)
 
 bool IsFightingParty(Player const& player, Player const& owner, Unit const& enemy)
 {
-    if (enemy.IsInCombatWith(&player) || enemy.IsInCombatWith(&owner))
+    if (HasActiveDuel(player))
+        return &enemy == player.duel->Opponent;
+
+    if (enemy.IsInCombatWith(&player) || (enemy.IsInCombatWith(&owner) && !IsDuelOpponent(owner, enemy)))
         return true;
 
     if (Group const* group = player.GetGroup())
         for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
-            if (Player const* member = ref->GetSource(); member && enemy.IsInCombatWith(member))
+            if (Player const* member = ref->GetSource(); member && enemy.IsInCombatWith(member) &&
+                !IsDuelOpponent(*member, enemy))
                 return true;
 
     return false;
@@ -508,6 +522,7 @@ Player* FindPartyTank(Player const& player)
     if (Group const* group = player.GetGroup())
         for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
             if (Player* member = ref->GetSource(); member && member != &player && member->IsAlive() &&
+                !HasActiveDuel(*member) &&
                 player.IsWithinDistInMap(member, CombatAssistRange) && (PartyRole(*member) & lfg::PLAYER_ROLE_TANK))
                 return member;
 
@@ -581,7 +596,7 @@ void VisitHealingParty(Player& player, Player& owner, Visitor const& visit)
 {
     auto consider = [&](Player& member)
     {
-        if (member.IsAlive() && player.IsWithinDistInMap(&member, CombatAssistRange) &&
+        if (member.IsAlive() && !HasActiveDuel(member) && player.IsWithinDistInMap(&member, CombatAssistRange) &&
             player.IsValidAssistTarget(&member))
             visit(member);
     };
@@ -625,7 +640,8 @@ Unit* SelectHealingTarget(Player& player, Player& owner)
     if (tank)
         return tank;
 
-    return owner.IsAlive() && player.IsWithinDistInMap(&owner, CombatAssistRange) ? &owner : &player;
+    return owner.IsAlive() && !HasActiveDuel(owner) && player.IsWithinDistInMap(&owner, CombatAssistRange)
+        ? &owner : &player;
 }
 
 bool DispelPartyMember(Player& player, Player& owner, Unit& ally, uint32 ability)
@@ -2656,7 +2672,7 @@ struct CombatBehavior
     CombatStyle Style = CombatStyle::Melee;
 };
 
-CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build)
+CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build, bool duel = false)
 {
     static constexpr CombatBehavior assist{ SelectAssistTarget, nullptr, nullptr, nullptr };
     static constexpr CombatBehavior protectionPaladin
@@ -2741,6 +2757,18 @@ CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build)
         CombatBehavior{ SelectDamageTarget, PrepareDestruction, UseDestructionAction,
             PositionCaster, CombatStyle::Ranged }
     };
+    if (duel && build.Role == BotRole::Healer)
+    {
+        switch (build.Class)
+        {
+            case CLASS_DRUID: return balanceDruid;
+            case CLASS_PALADIN: return retributionPaladin;
+            case CLASS_PRIEST: return priest[2];
+            case CLASS_SHAMAN: return shaman[0];
+            default: return assist;
+        }
+    }
+
     if (build.Class == CLASS_MAGE && build.PrimaryTree < mage.size())
         return mage[build.PrimaryTree];
 
@@ -2989,7 +3017,8 @@ bool BuffNearbyParty(Player& caster)
 
 bool UpdateClassMode(Player& player, BotTalentBuild const& build, bool fighting)
 {
-    uint32 const spell = PreferredMode(player, build, fighting);
+    bool const casterDruidDuel = build.Class == CLASS_DRUID && build.Role == BotRole::Healer && HasActiveDuel(player);
+    uint32 const spell = casterDruidDuel ? 0 : PreferredMode(player, build, fighting);
     if (spell && (player.HasAura(spell) || player.HasSpellCooldown(spell)))
         return false;
 
@@ -3164,7 +3193,11 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
     if (!target || player.IsCrowdControlled())
         return;
 
-    CombatBehavior const& behavior = GetCombatBehavior(build);
+    bool const duel = HasActiveDuel(player);
+    if (duel && target != player.duel->Opponent)
+        return;
+
+    CombatBehavior const& behavior = GetCombatBehavior(build, duel);
     bool const hunter = build.Class == CLASS_HUNTER;
     bool const hunterMelee = hunter &&
         (!player.GetWeaponForAttack(RANGED_ATTACK, true) || player.IsWithinMeleeRange(target));
@@ -3174,8 +3207,10 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
             shot && (hunterMelee || shot->m_targets.GetUnitTargetGUID() != targetGuid))
             player.InterruptSpell(CURRENT_AUTOREPEAT_SPELL);
 
-    bool const validTarget = style == CombatStyle::Healing
-        ? target->IsAlive() && player.IsValidAssistTarget(target) : CanAttack(player, *target);
+    bool const validTarget = duel
+        ? CombatManager::CanBeginCombat(&player, target) && player.IsValidAttackTarget(target)
+        : style == CombatStyle::Healing ? target->IsAlive() && player.IsValidAssistTarget(target)
+                                       : CanAttack(player, *target);
     if (!validTarget)
         return;
 
