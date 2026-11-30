@@ -44,6 +44,7 @@
 #include "QuestDef.h"
 #include "Random.h"
 #include "SharedDefines.h"
+#include "Spell.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "TC9Sidecar.h"
@@ -122,6 +123,8 @@ struct PlayerBot
     TimePoint NextBuffCheck{};
     TimePoint NextModeCheck{};
     TimePoint NextEquipmentCheck{};
+    TimePoint NextPetCheck{};
+    uint32 HunterPetEntry = 0;
     PlayerBots::BotCombatState CombatState;
     uint32 FoodSpell = 0;
     uint32 DrinkSpell = 0;
@@ -922,6 +925,9 @@ void LeaveBotCombat(PlayerBot& bot, Player& player)
     bot.CombatState = {};
     StopBotMovement(player);
     PlayerBots::StopCombatPet(player);
+    if (bot.Build->Class == CLASS_HUNTER)
+        player.InterruptSpell(CURRENT_AUTOREPEAT_SPELL);
+
     player.AttackStop();
 }
 
@@ -992,6 +998,13 @@ void UpdateBotFollowing(PlayerBot& bot, Player& player, Player& owner, TimePoint
 {
     bool const canAct = player.IsInMap(&owner) && player.InSamePhase(&owner) && !player.IsMounted() &&
                         !player.GetVehicle() && !player.IsInFlight() && !player.HasUnitState(UNIT_STATE_NOT_MOVE);
+    if (canAct && !owner.IsInCombat() && PlayerBots::ResurrectNearbyParty(player))
+        return;
+
+    if (Spell const* cast = player.GetCurrentSpell(CURRENT_GENERIC_SPELL);
+        cast && cast->GetSpellInfo()->HasEffect(SPELL_EFFECT_RESURRECT_NEW) && player.IsNonMeleeSpellCast(false))
+        return;
+
     bool const druid = bot.Build->Class == CLASS_DRUID;
     if (druid && canAct && !bot.FoodSpell && !bot.DrinkSpell && UpdateBotMode(bot, player, now, false))
         return;
@@ -1035,7 +1048,8 @@ void UpdateBotFollowing(PlayerBot& bot, Player& player, Player& owner, TimePoint
         }
 
         bot.NextBuffCheck = now + Milliseconds{1500};
-        if (PlayerBots::PrepareForCombat(player, *bot.Build) || PlayerBots::BuffNearbyParty(player))
+        if ((bot.Build->Class == CLASS_HUNTER && PlayerBots::PrepareHunterPet(player, bot.HunterPetEntry)) ||
+            PlayerBots::PrepareForCombat(player, *bot.Build) || PlayerBots::BuffNearbyParty(player))
             return;
     }
 
@@ -1048,6 +1062,12 @@ void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now
     if (owner && owner->IsBeingTeleportedFar())
     {
         StopBotRest(bot, player);
+        return;
+    }
+
+    if (player.isDead() && player.isResurrectRequested() && !player.IsBeingTeleported())
+    {
+        player.ResurectUsingRequestData();
         return;
     }
 
@@ -1090,12 +1110,22 @@ void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now
     {
         bot.NextModeCheck = {};
         StopBotMovement(player);
+        if (Spell const* cast = player.GetCurrentSpell(CURRENT_GENERIC_SPELL);
+            cast && cast->GetSpellInfo()->HasEffect(SPELL_EFFECT_RESURRECT_NEW))
+            player.InterruptSpell(CURRENT_GENERIC_SPELL);
     }
 
     bot.State = BotState::Combat;
     bot.OutOfRangeSince.reset();
     if (UpdateBotMode(bot, player, now, true))
         return;
+
+    if (bot.Build->Class == CLASS_HUNTER && now >= bot.NextPetCheck)
+    {
+        bot.NextPetCheck = now + Seconds{1};
+        if (PlayerBots::PrepareHunterPet(player, bot.HunterPetEntry))
+            return;
+    }
 
     PlayerBots::UpdateCombat(player, *owner, *bot.Build, target, bot.CombatState, now);
 }

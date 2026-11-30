@@ -119,6 +119,18 @@ Unholy DPS uses Scourge Strike and Death Coil, keeps a ghoul when it learns Mast
 a gargoyle against durable enemies. Death knights maintain their own diseases, spread them only on safe
 packs, and use learned strikes while leveling into their full rotations.
 
+Hunters use Auto Shot and their specialization's shots, moving out of melee range when room allows. Once
+they learn their pet abilities, each hunter gets a wolf, cat, or raptor. The pet assists the hunter's
+target and uses its normal single-target abilities and utility. Hunters heal injured pets and cast Revive
+Pet when they can do so safely.
+
+Elemental shamans cast Flame Shock, Lava Burst, and Lightning Bolt from range. Enhancement shamans use
+weapon imbues, Stormstrike, Lava Lash, Maelstrom Weapon and Feral Spirit. Restoration shamans use Earth
+Shield, Riptide, direct or chain healing, and dispels. Shamans maintain useful totems during combat.
+
+Out of combat, priests, paladins, shamans, and druids with a learned resurrection spell can resurrect
+nearby party members. Players accept the normal resurrection prompt, while bots accept it automatically.
+
 A bot goes offline when it is removed from the group. All bots you created go offline when you log out, leave your
 group, or the group disbands. The characters and their group memberships are held in memory.
 

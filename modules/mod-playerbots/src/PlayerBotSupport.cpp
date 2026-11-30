@@ -2,6 +2,7 @@
 #include "CellImpl.h"
 #include "CharmInfo.h"
 #include "CombatManager.h"
+#include "Corpse.h"
 #include "Creature.h"
 #include "CreatureAI.h"
 #include "GridNotifiersImpl.h"
@@ -9,12 +10,15 @@
 #include "GroupReference.h"
 #include "ItemTemplate.h"
 #include "LFGMgr.h"
+#include "Map.h"
 #include "MotionMaster.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Pet.h"
+#include "PetDefines.h"
 #include "Player.h"
 #include "PlayerBotTalents.h"
+#include "Random.h"
 #include "SharedDefines.h"
 #include "Spell.h"
 #include "SpellAuras.h"
@@ -1070,7 +1074,7 @@ bool UseDestructionAction(Player& player, Player& owner, Unit& target)
 }
 
 bool PositionRangedCaster(Player& player, Player const& owner, Unit& enemy, BotCombatState& state,
-    TimePoint now, float range)
+    TimePoint now, float range, bool keepMinimumRange = false)
 {
     if (IsRepositioning(player))
         return true;
@@ -1099,7 +1103,8 @@ bool PositionRangedCaster(Player& player, Player const& owner, Unit& enemy, BotC
     }
 
     state.FollowTarget.Clear();
-    if (enemy.GetVictim() == &player && player.IsWithinMeleeRange(&enemy) && !player.IsImmobilizedState() &&
+    if ((keepMinimumRange || enemy.GetVictim() == &player) && player.IsWithinMeleeRange(&enemy) &&
+        !player.IsImmobilizedState() &&
         now >= state.NextPositionCheck)
     {
         state.NextPositionCheck = now + Seconds{4};
@@ -2301,6 +2306,347 @@ bool UseUnholyDeathKnightAction(Player& player, Player& owner, Unit& target)
            RecoverDeathKnightRunes(player, target);
 }
 
+enum HunterSpell : uint32
+{
+    AutoShot = 75,
+    TameBeast = 1515,
+    RevivePet = 982,
+    MendPet = 136,
+    BestialWrath = 19574,
+    KillCommand = 34026,
+    RapidFire = 3045,
+    SerpentSting = 1978,
+    ArcaneShot = 3044,
+    SteadyShot = 56641,
+    KillShot = 53351,
+    MultiShot = 2643,
+    RaptorStrike = 2973,
+    MongooseBite = 1495,
+    ChimeraShot = 53209,
+    AimedShot = 19434,
+    Readiness = 23989,
+    ExplosiveShot = 53301,
+    BlackArrow = 3674,
+    HuntersMark = 1130,
+    SilencingShot = 34490,
+};
+
+void ConfigureHunterPet(Pet& pet)
+{
+    // Single-target attacks and utility retain the native pet AI's focus and cooldown checks.
+    constexpr std::array enabled{ 16827u, 17253u, 49966u, 24604u, 59881u, 50498u, 23099u }; // Includes Dash.
+    for (auto const& [id, data] : pet.m_spells)
+    {
+        SpellInfo const* spell = sSpellMgr->GetSpellInfo(id);
+        if (data.state != PETSPELL_REMOVED && spell && spell->IsAutocastable())
+            pet.ToggleAutocast(spell, std::ranges::find(enabled, sSpellMgr->GetFirstSpellInChain(id)) != enabled.end());
+    }
+}
+
+bool StartHunterAutoShot(Player& player, Unit& target)
+{
+    if (Spell const* shot = player.GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
+    {
+        if (shot->GetSpellInfo()->Id == AutoShot && shot->m_targets.GetUnitTargetGUID() == target.GetGUID())
+            return false;
+
+        player.InterruptSpell(CURRENT_AUTOREPEAT_SPELL);
+    }
+
+    return TryCombatSpell(player, target, AutoShot);
+}
+
+bool UseHunterOpening(Player& player, Unit& target)
+{
+    if (player.IsWithinMeleeRange(&target))
+        return false;
+
+    if (StartHunterAutoShot(player, target))
+        return true;
+
+    if (target.GetHealthPct() <= 20.0f && TryCombatSpell(player, target, KillShot))
+        return true;
+
+    if (Pet* pet = player.GetPet(); pet && pet->IsAlive() && pet->GetVictim() == &target)
+    {
+        if (pet->GetHealthPct() < 60.0f && !pet->GetAuraOfRankedSpell(MendPet, player.GetGUID()) &&
+            TryCombatSpell(player, *pet, MendPet))
+            return true;
+
+        if (DurableEnemy(player, target) && TryCombatSpell(player, player, KillCommand))
+            return true;
+    }
+
+    return DurableEnemy(player, target) &&
+           ((!target.GetAuraOfRankedSpell(HuntersMark) && TryCombatSpell(player, target, HuntersMark)) ||
+            TryCombatSpell(player, player, RapidFire));
+}
+
+bool UseHunterFiller(Player& player, Player& owner, Unit& target, bool useArcaneShot)
+{
+    if (player.IsWithinMeleeRange(&target))
+        return TryCombatSpell(player, target, MongooseBite) ||
+               (player.GetVictim() == &target && !player.GetCurrentSpell(CURRENT_MELEE_SPELL) &&
+                TryCombatSpell(player, target, RaptorStrike));
+
+    return TryPlateArea(player, owner, target, target, MultiShot, 20.0f, 2) ||
+           (useArcaneShot && TryCombatSpell(player, target, ArcaneShot)) ||
+           TryCombatSpell(player, target, SteadyShot);
+}
+
+bool UseBeastMasteryAction(Player& player, Player& owner, Unit& target)
+{
+    if (UseHunterOpening(player, target))
+        return true;
+
+    if (DurableEnemy(player, target))
+        if (Pet* pet = player.GetPet(); pet && pet->IsAlive() && pet->GetVictim() == &target &&
+            TryCombatSpell(player, *pet, BestialWrath))
+            return true;
+
+    return ApplyDamageAura(player, target, SerpentSting, 40.0f) || UseHunterFiller(player, owner, target, true);
+}
+
+bool UseMarksmanshipAction(Player& player, Player& owner, Unit& target)
+{
+    if ((CanKick(target) && TryCombatSpell(player, target, SilencingShot)) || UseHunterOpening(player, target))
+        return true;
+
+    if (DurableEnemy(player, target) && player.HasSpell(RapidFire) && player.HasSpellCooldown(RapidFire) &&
+        !player.HasAura(RapidFire) && TryCombatSpell(player, player, Readiness))
+        return true;
+
+    return ApplyDamageAura(player, target, SerpentSting, 40.0f) ||
+           TryCombatSpell(player, target, ChimeraShot) || TryCombatSpell(player, target, AimedShot) ||
+           UseHunterFiller(player, owner, target, !player.HasSpell(ChimeraShot));
+}
+
+bool UseSurvivalHunterAction(Player& player, Player& owner, Unit& target)
+{
+    return UseHunterOpening(player, target) ||
+           (!target.GetAuraOfRankedSpell(ExplosiveShot, player.GetGUID()) &&
+            TryCombatSpell(player, target, ExplosiveShot)) ||
+           ApplyDamageAura(player, target, BlackArrow, 60.0f) ||
+           ApplyDamageAura(player, target, SerpentSting, 40.0f) ||
+           TryCombatSpell(player, target, AimedShot) ||
+           UseHunterFiller(player, owner, target, !player.HasSpell(ExplosiveShot));
+}
+
+bool PositionHunter(Player& player, Player const& owner, Unit& enemy, BotCombatState& state, TimePoint now)
+{
+    return player.GetWeaponForAttack(RANGED_ATTACK, true) &&
+           PositionRangedCaster(player, owner, enemy, state, now, 30.0f, true);
+}
+
+enum ShamanSpell : uint32
+{
+    LightningBolt = 403,
+    ChainLightning = 421,
+    LavaBurst = 51505,
+    FlameShock = 8050,
+    EarthShock = 8042,
+    WindShear = 57994,
+    Stormstrike = 17364,
+    LavaLash = 60103,
+    MaelstromWeapon = 53817,
+    FeralSpirit = 51533,
+    ChainHeal = 1064,
+    EarthShield = 974,
+    Riptide = 61295,
+    HealingWave = 331,
+    LesserHealingWave = 8004,
+    NaturesSwiftnessShaman = 16188,
+    ManaTideTotem = 16190,
+    StrengthOfEarth = 8075,
+    WrathOfAir = 3738,
+    WindfuryTotem = 8512,
+    ManaSpring = 5675,
+    HealingStream = 5394,
+    TotemOfWrath = 30706,
+    FlametongueTotem = 8227,
+    FireNova = 1535,
+    WindfuryWeapon = 8232,
+    FlametongueWeapon = 8024,
+    EarthlivingWeapon = 51730,
+    WaterShield = 52127,
+    LightningShield = 324,
+    CleanseSpirit = 51886,
+    CureToxins = 526,
+};
+
+bool ImbueShamanWeapon(Player& player, WeaponAttackType hand, std::initializer_list<uint32> imbues)
+{
+    Item* weapon = player.GetWeaponForAttack(hand, true);
+    if (!weapon || weapon->GetEnchantmentId(TEMP_ENCHANTMENT_SLOT))
+        return false;
+
+    for (uint32 first : imbues)
+        if (SpellInfo const* spell = ReadySpell(player, first))
+        {
+            SpellCastTargets targets;
+            targets.SetItemTarget(weapon);
+            return player.CastSpell(targets, spell, nullptr) == SPELL_CAST_OK;
+        }
+
+    return false;
+}
+
+bool PrepareElementalShaman(Player& player)
+{
+    return MaintainSelfBuff(player, { WaterShield, LightningShield }) ||
+           ImbueShamanWeapon(player, BASE_ATTACK, { FlametongueWeapon });
+}
+
+bool PrepareEnhancementShaman(Player& player)
+{
+    return MaintainSelfBuff(player, { LightningShield }) ||
+           ImbueShamanWeapon(player, BASE_ATTACK, { WindfuryWeapon, FlametongueWeapon }) ||
+           ImbueShamanWeapon(player, OFF_ATTACK, { FlametongueWeapon });
+}
+
+bool PrepareRestorationShaman(Player& player)
+{
+    return MaintainSelfBuff(player, { WaterShield }) ||
+           ImbueShamanWeapon(player, BASE_ATTACK, { EarthlivingWeapon, FlametongueWeapon });
+}
+
+Creature* FindShamanTotem(Player& player, uint8 slot)
+{
+    ObjectGuid const guid = player.m_SummonSlot[slot];
+    return guid ? player.GetMap()->GetCreature(guid) : nullptr;
+}
+
+bool CastShamanTotem(Player& player, uint8 slot, uint32 first)
+{
+    if (!ReadySpell(player, first))
+        return false;
+
+    // At low levels the native cast still requires the corresponding class quest totem.
+    constexpr std::array tools{ 5176u, 5175u, 5177u, 5178u };
+    uint32 const tool = tools[slot - SUMMON_SLOT_TOTEM_FIRE];
+    return (player.HasItemCount(tool) || player.AddItem(tool, 1)) && TryCombatSpell(player, player, first);
+}
+
+bool MaintainShamanTotem(Player& player, uint8 slot, std::initializer_list<uint32> spells)
+{
+    if (Creature const* totem = FindShamanTotem(player, slot); totem && totem->IsAlive() &&
+        player.IsWithinDistInMap(totem, 23.0f))
+        return false;
+
+    for (uint32 first : spells)
+        if (CastShamanTotem(player, slot, first))
+            return true;
+
+    return false;
+}
+
+bool UseShamanTotems(Player& player, bool melee)
+{
+    if (MaintainShamanTotem(player, SUMMON_SLOT_TOTEM_FIRE, { TotemOfWrath, FlametongueTotem }))
+        return true;
+
+    if (melee ? MaintainShamanTotem(player, SUMMON_SLOT_TOTEM_AIR, { WindfuryTotem, WrathOfAir }) :
+                MaintainShamanTotem(player, SUMMON_SLOT_TOTEM_AIR, { WrathOfAir, WindfuryTotem }))
+        return true;
+
+    return MaintainShamanTotem(player, SUMMON_SLOT_TOTEM_EARTH, { StrengthOfEarth }) ||
+           MaintainShamanTotem(player, SUMMON_SLOT_TOTEM_WATER, { HealingStream, ManaSpring });
+}
+
+bool UseShamanFireNova(Player& player, Player& owner)
+{
+    if (!ReadySpell(player, FireNova))
+        return false;
+
+    Creature const* totem = FindShamanTotem(player, SUMMON_SLOT_TOTEM_FIRE);
+    return totem && SafeDamageArea(player, owner, *totem, 10.0f, 3) &&
+           TryCombatSpell(player, player, FireNova);
+}
+
+bool UseElementalShamanAction(Player& player, Player& owner, Unit& target)
+{
+    if ((CanKick(target) && TryCombatSpell(player, target, WindShear)) ||
+        (DurableEnemy(player, target) && (PrepareElementalShaman(player) || UseShamanTotems(player, false))) ||
+        ApplyDamageAura(player, target, FlameShock, 45.0f))
+        return true;
+
+    return TryCombatSpell(player, target, LavaBurst) ||
+           TryPlateArea(player, owner, target, target, ChainLightning, 30.0f, 2) ||
+           UseShamanFireNova(player, owner) || TryCombatSpell(player, target, LightningBolt) ||
+           TryCombatSpell(player, target, EarthShock);
+}
+
+bool UseEnhancementShamanAction(Player& player, Player& owner, Unit& target)
+{
+    if (CanKick(target) && TryCombatSpell(player, target, WindShear))
+        return true;
+
+    if (DurableEnemy(player, target) &&
+        (PrepareEnhancementShaman(player) ||
+         (player.GetVictim() == &target && TryCombatSpell(player, player, FeralSpirit)) ||
+         UseShamanTotems(player, true)))
+        return true;
+
+    if (Aura const* maelstrom = player.GetAura(MaelstromWeapon); maelstrom && maelstrom->GetStackAmount() >= 5)
+        if (TryPlateArea(player, owner, target, target, ChainLightning, 30.0f, 2) ||
+            TryCombatSpell(player, target, LightningBolt))
+            return true;
+
+    if (!player.IsWithinMeleeRange(&target))
+        return ApplyDamageAura(player, target, FlameShock, 55.0f) || TryCombatSpell(player, target, EarthShock);
+
+    return TryCombatSpell(player, target, Stormstrike) || ApplyDamageAura(player, target, FlameShock, 45.0f) ||
+           UseShamanFireNova(player, owner) || TryCombatSpell(player, target, LavaLash) ||
+           TryCombatSpell(player, target, EarthShock);
+}
+
+bool UseRestorationShamanAction(Player& player, Player& owner, Unit& ally)
+{
+    float const health = ally.GetHealthPct();
+    if (health < 35.0f && ((player.HasAura(NaturesSwiftnessShaman) && TryCombatSpell(player, ally, HealingWave)) ||
+        TryCombatSpell(player, player, NaturesSwiftnessShaman)))
+        return true;
+
+    if (health < 80.0f && !ally.GetAuraOfRankedSpell(Riptide, player.GetGUID()) &&
+        TryCombatSpell(player, ally, Riptide))
+        return true;
+
+    if (health < 45.0f &&
+        (TryCombatSpell(player, ally, LesserHealingWave) || TryCombatSpell(player, ally, HealingWave)))
+        return true;
+
+    if (health < 80.0f && ReadySpell(player, ChainHeal))
+    {
+        uint32 injured = 0;
+        VisitHealingParty(player, owner, [&](Player const& member)
+        {
+            if (&member != &ally && member.GetHealthPct() < 82.0f && ally.IsWithinDistInMap(&member, 12.5f))
+                ++injured;
+        });
+        if (injured && TryCombatSpell(player, ally, ChainHeal))
+            return true;
+    }
+
+    if (health < 75.0f && ((health < 50.0f && TryCombatSpell(player, ally, HealingWave)) ||
+        TryCombatSpell(player, ally, LesserHealingWave) || TryCombatSpell(player, ally, HealingWave)))
+        return true;
+
+    if (DispelPartyMember(player, owner, ally, player.HasSpell(CleanseSpirit) ? CleanseSpirit : CureToxins))
+        return true;
+
+    Player* tank = FindPartyTank(player);
+    if (!tank && owner.IsAlive())
+        tank = &owner;
+
+    if (tank && !tank->GetAuraOfRankedSpell(EarthShield) && TryCombatSpell(player, *tank, EarthShield))
+        return true;
+
+    if (player.GetPowerPct(POWER_MANA) < 30.0f && CastShamanTotem(player, SUMMON_SLOT_TOTEM_WATER, ManaTideTotem))
+        return true;
+
+    return PrepareRestorationShaman(player) || UseShamanTotems(player, false);
+}
+
 struct CombatBehavior
 {
     Unit* (*Select)(Player&, Player&);
@@ -2336,6 +2682,21 @@ CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build)
         CombatBehavior{ SelectDamageTarget, PrepareStealthRogue, UseAssassinationAction, PositionRetribution },
         CombatBehavior{ SelectDamageTarget, PrepareRoguePoisons, UseCombatRogueAction, PositionRetribution },
         CombatBehavior{ SelectDamageTarget, PrepareStealthRogue, UseSubtletyAction, PositionRetribution }
+    };
+    static constexpr std::array hunter
+    {
+        CombatBehavior{ SelectDamageTarget, nullptr, UseBeastMasteryAction, PositionHunter, CombatStyle::Ranged },
+        CombatBehavior{ SelectDamageTarget, nullptr, UseMarksmanshipAction, PositionHunter, CombatStyle::Ranged },
+        CombatBehavior{ SelectDamageTarget, nullptr, UseSurvivalHunterAction, PositionHunter, CombatStyle::Ranged }
+    };
+    static constexpr std::array shaman
+    {
+        CombatBehavior{ SelectDamageTarget, PrepareElementalShaman, UseElementalShamanAction,
+            PositionCaster, CombatStyle::Ranged },
+        CombatBehavior{ SelectDamageTarget, PrepareEnhancementShaman, UseEnhancementShamanAction,
+            PositionRetribution },
+        CombatBehavior{ SelectHealingTarget, PrepareRestorationShaman, UseRestorationShamanAction,
+            PositionHealer, CombatStyle::Healing }
     };
     static constexpr std::array warrior
     {
@@ -2388,6 +2749,12 @@ CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build)
 
     if (build.Class == CLASS_ROGUE && build.PrimaryTree < rogue.size())
         return rogue[build.PrimaryTree];
+
+    if (build.Class == CLASS_HUNTER && build.PrimaryTree < hunter.size())
+        return hunter[build.PrimaryTree];
+
+    if (build.Class == CLASS_SHAMAN && build.PrimaryTree < shaman.size())
+        return shaman[build.PrimaryTree];
 
     if (build.Class == CLASS_WARRIOR && build.PrimaryTree < warrior.size())
         return warrior[build.PrimaryTree];
@@ -2652,6 +3019,120 @@ bool PrepareForCombat(Player& player, BotTalentBuild const& build)
     return behavior.Prepare && behavior.Prepare(player);
 }
 
+bool PrepareHunterPet(Player& player, uint32& entry)
+{
+    if (player.GetLevel() < 10 || !(player.HasSpell(TameBeast) || player.HasSpell(RevivePet)) ||
+        player.IsBeingTeleported() || player.IsNonMeleeSpellCast(false, false, true))
+        return false;
+
+    if (Pet* pet = player.GetPet())
+    {
+        if (!pet->IsAlive())
+            return player.getAttackers().empty() && TryCombatSpell(player, player, RevivePet);
+
+        ConfigureHunterPet(*pet);
+        return !player.IsInCombat() && pet->GetHealthPct() < 70.0f && !pet->GetAuraOfRankedSpell(MendPet) &&
+               TryCombatSpell(player, *pet, MendPet);
+    }
+
+    if (!player.getAttackers().empty())
+        return false;
+
+    // The transient session has no persisted pet to load after a map transfer.
+    constexpr std::array pets{ 1131u, 2043u, 685u }; // Winter Wolf, Nightsaber Stalker, Stranglethorn Raptor.
+    if (!entry)
+        entry = pets[urand(0, static_cast<uint32>(pets.size() - 1))];
+
+    CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(entry);
+    if (!creature || !creature->IsTameable(false))
+        return false;
+
+    PetStable& stable = player.GetOrInitPetStable();
+    stable.CurrentPet.reset();
+    stable.UnslottedPets.clear();
+    player.SetTemporaryUnsummonedPetNumber(0);
+    if (Pet* pet = player.CreatePet(entry, TameBeast))
+    {
+        ConfigureHunterPet(*pet);
+        pet->SetPower(POWER_HAPPINESS, pet->GetMaxPower(POWER_HAPPINESS));
+        pet->SetReactState(REACT_PASSIVE);
+        return true;
+    }
+
+    return false;
+}
+
+bool ResurrectNearbyParty(Player& player)
+{
+    uint32 first;
+    switch (player.getClass())
+    {
+        case CLASS_PRIEST: first = 2006; break;
+        case CLASS_PALADIN: first = 7328; break;
+        case CLASS_SHAMAN: first = 2008; break;
+        case CLASS_DRUID: first = 50769; break;
+        default: return false;
+    }
+
+    Group const* group = player.GetGroup();
+    SpellInfo const* spell = group ? ReadySpell(player, first) : nullptr;
+    if (!spell || player.IsInCombat() || player.IsNonMeleeSpellCast(false) ||
+        int32(player.GetPower(POWER_MANA)) < spell->CalcPowerCost(&player, spell->GetSchoolMask()))
+        return false;
+
+    for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+        if (Player const* member = ref->GetSource(); member && member->IsInCombat() && player.IsInMap(member))
+            return false;
+
+    for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+    {
+        Player* member = ref->GetSource();
+        if (!member || !member->isDead() || member->isResurrectRequested() || member->IsBeingTeleported())
+            continue;
+
+        Corpse* corpse = member->GetCorpse();
+        WorldObject const* body = corpse ? static_cast<WorldObject const*>(corpse) : member;
+        if (!player.IsWithinDistInMap(body, spell->GetMaxRange(true, &player)) || !player.IsWithinLOSInMap(body))
+            continue;
+
+        bool alreadyCasting = false;
+        for (GroupReference const* casterRef = group->GetFirstMember(); casterRef; casterRef = casterRef->next())
+            if (Player const* caster = casterRef->GetSource(); caster && caster != &player)
+                if (Spell const* cast = caster->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+                    cast && cast->GetSpellInfo()->HasEffect(SPELL_EFFECT_RESURRECT_NEW) &&
+                    (cast->m_targets.GetUnitTargetGUID() == member->GetGUID() ||
+                     (corpse && cast->m_targets.GetCorpseTargetGUID() == corpse->GetGUID())))
+                    alreadyCasting = true;
+
+        if (alreadyCasting)
+            continue;
+
+        if (player.getClass() == CLASS_DRUID)
+            for (uint32 form : DruidCombatForms)
+                if (player.HasAura(form, player.GetGUID()))
+                {
+                    player.RemoveAurasDueToSpell(form, player.GetGUID());
+                    return true;
+                }
+
+        MotionMaster* motion = player.GetMotionMaster();
+        if (motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == FOLLOW_MOTION_TYPE)
+            motion->MovementExpiredOnSlot(MOTION_SLOT_ACTIVE);
+
+        player.StopMoving();
+        player.SetStandState(UNIT_STAND_STATE_STAND);
+        SpellCastTargets targets;
+        if (corpse)
+            targets.SetCorpseTarget(corpse);
+        else
+            targets.SetUnitTarget(member);
+
+        return player.CastSpell(targets, spell, nullptr) == SPELL_CAST_OK;
+    }
+
+    return false;
+}
+
 ObjectGuid SelectCombatTarget(Player& player, Player& owner, BotTalentBuild const& build)
 {
     if (Unit const* target = GetCombatBehavior(build).Select(player, owner))
@@ -2684,7 +3165,16 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
         return;
 
     CombatBehavior const& behavior = GetCombatBehavior(build);
-    bool const validTarget = behavior.Style == CombatStyle::Healing
+    bool const hunter = build.Class == CLASS_HUNTER;
+    bool const hunterMelee = hunter &&
+        (!player.GetWeaponForAttack(RANGED_ATTACK, true) || player.IsWithinMeleeRange(target));
+    CombatStyle const style = hunterMelee ? CombatStyle::Melee : behavior.Style;
+    if (hunter)
+        if (Spell const* shot = player.GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL);
+            shot && (hunterMelee || shot->m_targets.GetUnitTargetGUID() != targetGuid))
+            player.InterruptSpell(CURRENT_AUTOREPEAT_SPELL);
+
+    bool const validTarget = style == CombatStyle::Healing
         ? target->IsAlive() && player.IsValidAssistTarget(target) : CanAttack(player, *target);
     if (!validTarget)
         return;
@@ -2700,11 +3190,11 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
             return;
     }
 
-    if (player.IsNonMeleeSpellCast(false))
+    if (player.IsNonMeleeSpellCast(false, false, hunter))
         return;
 
     bool const sameTarget = player.GetVictim() == target;
-    if (player.GetVictim() && (behavior.Style != CombatStyle::Melee || !sameTarget))
+    if (player.GetVictim() && (style != CombatStyle::Melee || !sameTarget))
     {
         state.NextPositionCheck = {};
         MotionMaster* motion = player.GetMotionMaster();
@@ -2716,7 +3206,7 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
         return;
     }
 
-    if (behavior.Style != CombatStyle::Melee)
+    if (style != CombatStyle::Melee)
     {
         if ((!behavior.Position || !behavior.Position(player, owner, *target, state, now)) && behavior.Act)
             behavior.Act(player, owner, *target);
