@@ -145,6 +145,16 @@ Bots avoid growing Slime Pools and bring Paralytic Toxin and Burning Bile carrie
 bots pause during Massive Crash and move out of the marked charge path. Hunters can dispel Frothing Rage
 on normal difficulty.
 
+- Lord Jaraxxus. Bots spread Legion Flame away from the raid, interrupt Fel Fireball, and remove Nether Power.
+  Damage dealers prioritize active portals, volcanoes, and their adds. Healers focus Incinerate Flesh targets.
+- Faction Champions. Bots focus low-health champions and enemy healers, interrupt heals, and use available
+  crowd control on secondary targets.
+- Twin Val'kyr. Tanks split the twins when possible. Bots take the matching essence for Vortex and heroic
+  Touch, dodge opposite-color orbs, and focus the shielded twin to interrupt Twin's Pact.
+- Anub'arak. Bots interrupt Shadow Strike, create Permafrost from Frost Spheres, and kite pursuing spikes
+  through the ice. Tanks bring Burrowers onto Permafrost. During Leeching Swarm, healers prioritize tanks
+  and Penetrating Cold targets and leave other allies at lower health.
+
 A bot goes offline when it is removed from the group. All bots you created go offline when you log out, leave your
 group, or the group disbands. The characters and their group memberships are held in memory.
 

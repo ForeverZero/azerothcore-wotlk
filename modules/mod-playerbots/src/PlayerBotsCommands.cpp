@@ -1137,7 +1137,7 @@ void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now
         if (encounter.Pause)
         {
             StopBotRest(bot, player);
-            if (!encounter.Target)
+            if (encounter.StopCombat)
             {
                 MotionMaster* motion = player.GetMotionMaster();
                 MovementGeneratorType const active = motion->GetMotionSlotType(MOTION_SLOT_ACTIVE);

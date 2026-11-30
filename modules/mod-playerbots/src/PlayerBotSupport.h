@@ -17,6 +17,7 @@ struct BotEncounterDecision
 {
     ObjectGuid Target;
     bool Pause = false;
+    bool StopCombat = false;
 };
 
 struct BotCombatState
