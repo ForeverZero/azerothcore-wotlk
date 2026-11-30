@@ -812,7 +812,7 @@ bool ApplyDamageAura(Player& player, Unit& target, uint32 spell, float minimumHe
            TryCombatSpell(player, target, spell);
 }
 
-bool TryGroundDamage(Player& player, Player const& owner, Unit& target, uint32 first)
+bool TryGroundDamage(Player& player, Player const& owner, Unit& target, uint32 first, uint32 minimum = 3)
 {
     SpellInfo const* spell = ReadySpell(player, first);
     if (!spell || target.isMoving() || !player.IsWithinDistInMap(&target, spell->GetMaxRange(false, &player)) ||
@@ -823,7 +823,7 @@ bool TryGroundDamage(Player& player, Player const& owner, Unit& target, uint32 f
     for (SpellEffectInfo const& effect : spell->Effects)
         radius = std::max(radius, effect.CalcRadius(&player));
 
-    if (radius <= 0.0f || !SafeDamageArea(player, owner, target, radius, 3))
+    if (radius <= 0.0f || !SafeDamageArea(player, owner, target, radius, minimum))
         return false;
 
     return player.CastSpell(target.GetPositionX(), target.GetPositionY(), target.GetPositionZ(), spell->Id, false) ==
@@ -1914,6 +1914,393 @@ bool UseBalanceDruidAction(Player& player, Player& owner, Unit& target)
     return TryCombatSpell(player, target, Wrath) || TryCombatSpell(player, target, Starfire);
 }
 
+enum WarriorSpell : uint32
+{
+    Charge = 100,
+    Intercept = 20252,
+    Taunt = 355,
+    ChallengingShout = 1161,
+    ShieldBash = 72,
+    Pummel = 6552,
+    Bloodrage = 2687,
+    BattleShout = 6673,
+    BlessingOfMight = 19740,
+    GreaterBlessingOfMight = 25782,
+    ShieldWall = 871,
+    LastStand = 12975,
+    ShieldBlock = 2565,
+    ShieldSlam = 23922,
+    Revenge = 6572,
+    ThunderClap = 6343,
+    Shockwave = 46968,
+    Devastate = 20243,
+    SunderArmor = 7386,
+    HeroicStrike = 78,
+    Cleave = 845,
+    Rend = 772,
+    Overpower = 7384,
+    MortalStrike = 12294,
+    Bladestorm = 46924,
+    SweepingStrikes = 12328,
+    Slam = 1464,
+    Execute = 5308,
+    SuddenDeath = 52437,
+    VictoryRush = 34428,
+    Bloodthirst = 23881,
+    Whirlwind = 1680,
+    Bloodsurge = 46916,
+    DeathWish = 12292,
+    Recklessness = 1719,
+    ConcussionBlow = 12809,
+};
+
+bool TryPlateArea(Player& player, Player const& owner, Unit& castTarget, Unit const& center,
+    uint32 spell, float radius, uint32 minimum)
+{
+    return ReadySpell(player, spell) && SafeDamageArea(player, owner, center, radius, minimum) &&
+           TryCombatSpell(player, castTarget, spell);
+}
+
+bool WarriorRageAction(Player& player)
+{
+    return (player.GetPowerPct(POWER_RAGE) < 15.0f && TryCombatSpell(player, player, Bloodrage)) ||
+           (!player.GetAuraOfRankedSpell(BlessingOfMight) && !player.GetAuraOfRankedSpell(GreaterBlessingOfMight) &&
+            MaintainSelfBuff(player, { BattleShout }));
+}
+
+bool QueueWarriorSwing(Player& player, Player& owner, Unit& target, float minimumRage)
+{
+    if (player.GetVictim() != &target || player.GetCurrentSpell(CURRENT_MELEE_SPELL) ||
+        player.GetPowerPct(POWER_RAGE) < minimumRage)
+        return false;
+
+    if (SpellInfo const* cleave = ReadySpell(player, Cleave))
+    {
+        Unit const& center = cleave->HasAttribute(SPELL_ATTR2_CHAIN_FROM_CASTER) ? player : target;
+        float const radius = cleave->JumpDistance > 0.0f ? cleave->JumpDistance : 10.0f;
+        if (SafeDamageArea(player, owner, center, radius, 2) && TryCombatSpell(player, target, Cleave))
+            return true;
+    }
+
+    return TryCombatSpell(player, target, HeroicStrike);
+}
+
+bool UseArmsWarriorAction(Player& player, Player& owner, Unit& target)
+{
+    if (!player.IsWithinMeleeRange(&target))
+        return TryCombatSpell(player, target, Charge);
+
+    bool const durable = DurableEnemy(player, target);
+    if ((CanKick(target) && TryCombatSpell(player, target, ShieldBash)) ||
+        (durable && ApplyDamageAura(player, target, Rend, 45.0f)) ||
+        TryCombatSpell(player, target, Overpower) ||
+        ((player.HasAura(SuddenDeath) || target.GetHealthPct() <= 20.0f) && TryCombatSpell(player, target, Execute)))
+        return true;
+
+    if (TryPlateArea(player, owner, player, player, SweepingStrikes, 8.0f, 2) ||
+        TryPlateArea(player, owner, player, player, Bladestorm, 8.0f, durable ? 1 : 2) ||
+        TryCombatSpell(player, target, MortalStrike) || TryCombatSpell(player, target, VictoryRush))
+        return true;
+
+    if (WarriorRageAction(player) || ApplyDamageAura(player, target, Rend, 70.0f) ||
+        QueueWarriorSwing(player, owner, target, player.HasSpell(MortalStrike) ? 85.0f : 35.0f))
+        return true;
+
+    return player.IsStopped() && player.GetPowerPct(POWER_RAGE) >= 35.0f && TryCombatSpell(player, target, Slam);
+}
+
+bool UseFuryWarriorAction(Player& player, Player& owner, Unit& target)
+{
+    if (!player.IsWithinMeleeRange(&target))
+        return TryCombatSpell(player, target, Charge) || TryCombatSpell(player, target, Intercept);
+
+    if (CanKick(target) && (TryCombatSpell(player, target, Pummel) || TryCombatSpell(player, target, ShieldBash)))
+        return true;
+
+    bool const durable = DurableEnemy(player, target);
+    if (durable && (TryCombatSpell(player, player, DeathWish) || TryCombatSpell(player, player, Recklessness)))
+        return true;
+
+    if (TryCombatSpell(player, target, Bloodthirst) ||
+        TryPlateArea(player, owner, player, player, Whirlwind, 8.0f, 1) ||
+        (player.HasAura(Bloodsurge) && TryCombatSpell(player, target, Slam)) ||
+        (target.GetHealthPct() <= 20.0f && TryCombatSpell(player, target, Execute)) ||
+        TryCombatSpell(player, target, VictoryRush))
+        return true;
+
+    if (WarriorRageAction(player) ||
+        QueueWarriorSwing(player, owner, target, player.HasSpell(Bloodthirst) ? 65.0f : 35.0f))
+        return true;
+
+    return !player.HasSpell(Bloodthirst) && ApplyDamageAura(player, target, Rend, 60.0f);
+}
+
+bool UseProtectionWarriorAction(Player& player, Player& owner, Unit& target)
+{
+    if (Player const* ally = AllyUnderAttack(player, owner, target))
+    {
+        if (ally->getAttackers().size() >= 2 && player.IsWithinDistInMap(&target, 10.0f) &&
+            TryPlateArea(player, owner, player, player, ChallengingShout, 10.0f, 2))
+            return true;
+
+        if (TryCombatSpell(player, target, Taunt))
+            return true;
+    }
+
+    bool const shield = player.GetShield(true);
+    float const health = player.GetHealthPct();
+    if ((health < 35.0f && shield && TryCombatSpell(player, player, ShieldWall)) ||
+        (health < 30.0f && !player.HasAura(ShieldWall) && TryCombatSpell(player, player, LastStand)))
+        return true;
+
+    if (!player.IsWithinMeleeRange(&target))
+        return TryCombatSpell(player, target, Charge) || TryCombatSpell(player, target, Intercept);
+
+    player.SetInFront(&target);
+    if (CanKick(target) && ((shield && TryCombatSpell(player, target, ShieldBash)) ||
+                            TryCombatSpell(player, target, ConcussionBlow)))
+        return true;
+
+    if (shield && target.GetVictim() == &player && TryCombatSpell(player, player, ShieldBlock))
+        return true;
+
+    if (TryPlateArea(player, owner, player, player, ThunderClap, 8.0f, 2) ||
+        TryPlateArea(player, owner, player, player, Shockwave, 10.0f, 2) ||
+        (shield && TryCombatSpell(player, target, ShieldSlam)) ||
+        TryPlateArea(player, owner, target, target, Revenge, 10.0f, 1))
+        return true;
+
+    float const swingRage = player.HasSpell(Devastate) ? 60.0f : 35.0f;
+    if (WarriorRageAction(player) || QueueWarriorSwing(player, owner, target, swingRage))
+        return true;
+
+    Aura const* sunder = target.GetAuraOfRankedSpell(SunderArmor);
+    if (TryCombatSpell(player, target, Devastate) ||
+        ((!sunder || sunder->GetStackAmount() < 5 || sunder->GetDuration() < 3000) &&
+         TryCombatSpell(player, target, SunderArmor)))
+        return true;
+
+    return TryPlateArea(player, owner, player, player, ThunderClap, 8.0f, 1);
+}
+
+enum DeathKnightSpell : uint32
+{
+    MindFreeze = 47528,
+    Strangulate = 47476,
+    DarkCommand = 56222,
+    DeathGrip = 49576,
+    IceboundFortitude = 48792,
+    AntiMagicShell = 48707,
+    VampiricBlood = 55233,
+    RuneTap = 48982,
+    BoneShield = 49222,
+    RuneStrike = 56815,
+    DeathStrike = 49998,
+    IcyTouch = 45477,
+    PlagueStrike = 45462,
+    FrostFever = 55095,
+    BloodPlague = 55078,
+    BloodStrike = 45902,
+    HeartStrike = 55050,
+    BloodBoil = 48721,
+    Pestilence = 50842,
+    DeathAndDecay = 43265,
+    HornOfWinter = 57330,
+    FrostStrike = 49143,
+    Obliterate = 49020,
+    HowlingBlast = 49184,
+    FreezingFog = 59052,
+    KillingMachine = 51124,
+    ScourgeStrike = 55090,
+    DeathCoil = 47541,
+    RaiseDead = 46584,
+    RaiseDeadReagent = 48289,
+    MasterOfGhouls = 52143,
+    GhoulFrenzy = 63560,
+    SummonGargoyle = 49206,
+    EmpowerRuneWeapon = 47568,
+};
+
+bool DeathKnightInterrupt(Player& player, Unit& target)
+{
+    return CanKick(target) &&
+           (TryCombatSpell(player, target, MindFreeze) || TryCombatSpell(player, target, Strangulate));
+}
+
+bool DeathKnightDefense(Player& player, Unit& target)
+{
+    return (player.GetHealthPct() < 35.0f && !player.getAttackers().empty() &&
+            TryCombatSpell(player, player, IceboundFortitude)) ||
+           (target.GetVictim() == &player && target.IsNonMeleeSpellCast(false) &&
+            TryCombatSpell(player, player, AntiMagicShell));
+}
+
+bool MaintainDeathKnightDiseases(Player& player, Unit& target)
+{
+    if (!DurableEnemy(player, target) && target.GetHealthPct() <= 35.0f)
+        return false;
+
+    ObjectGuid const caster = player.GetGUID();
+    return (!target.GetAura(FrostFever, caster) && TryCombatSpell(player, target, IcyTouch)) ||
+           (!target.GetAura(BloodPlague, caster) && TryCombatSpell(player, target, PlagueStrike));
+}
+
+bool SpreadDeathKnightDiseases(Player& player, Player& owner, Unit& target)
+{
+    constexpr float spreadRadius = 10.0f;
+    ObjectGuid const caster = player.GetGUID();
+    if (!ReadySpell(player, Pestilence) || !target.GetAura(FrostFever, caster) ||
+        !target.GetAura(BloodPlague, caster) || !SafeDamageArea(player, owner, target, spreadRadius, 2))
+        return false;
+
+    auto needsDiseases = [&](Unit const* enemy)
+    {
+        return enemy != &target && player.IsWithinLOSInMap(enemy) && target.IsWithinDistInMap(enemy, spreadRadius) &&
+               CanAttack(player, *enemy) && IsFightingParty(player, owner, *enemy) &&
+               (!enemy->GetAura(FrostFever, caster) || !enemy->GetAura(BloodPlague, caster));
+    };
+    Unit* secondary = nullptr;
+    Acore::UnitSearcher<decltype(needsDiseases)> searcher(&target, secondary, needsDiseases);
+    Cell::VisitObjects(&target, searcher, spreadRadius);
+    return secondary && TryCombatSpell(player, target, Pestilence);
+}
+
+bool RecoverDeathKnightRunes(Player& player, Unit& target)
+{
+    if (DurableEnemy(player, target) && ReadySpell(player, EmpowerRuneWeapon))
+    {
+        bool allRunesOnCooldown = true;
+        for (uint8 i = 0; i < MAX_RUNES; ++i)
+            allRunesOnCooldown &= player.GetRuneCooldown(i) != 0;
+
+        if (allRunesOnCooldown && TryCombatSpell(player, player, EmpowerRuneWeapon))
+            return true;
+    }
+
+    return player.GetPowerPct(POWER_RUNIC_POWER) < 30.0f && TryCombatSpell(player, player, HornOfWinter);
+}
+
+bool UseBloodDeathKnightAction(Player& player, Player& owner, Unit& target)
+{
+    if (AllyUnderAttack(player, owner, target))
+    {
+        if (TryCombatSpell(player, target, DarkCommand))
+            return true;
+
+        Creature const* creature = target.ToCreature();
+        if (creature && !creature->isWorldBoss() && !player.IsWithinMeleeRange(&target) &&
+            TryCombatSpell(player, target, DeathGrip))
+            return true;
+    }
+
+    float const health = player.GetHealthPct();
+    if (DeathKnightInterrupt(player, target) || DeathKnightDefense(player, target) ||
+        (health < 45.0f && TryCombatSpell(player, player, VampiricBlood)) ||
+        (health < 60.0f && TryCombatSpell(player, player, RuneTap)))
+        return true;
+
+    bool const melee = player.IsWithinMeleeRange(&target);
+    if ((melee && health < 45.0f && TryCombatSpell(player, target, DeathStrike)) ||
+        TryGroundDamage(player, owner, target, DeathAndDecay, 2) || MaintainDeathKnightDiseases(player, target))
+        return true;
+
+    if (!melee)
+        return TryCombatSpell(player, target, IcyTouch);
+
+    if ((player.GetVictim() == &target && !player.GetCurrentSpell(CURRENT_MELEE_SPELL) &&
+         TryCombatSpell(player, target, RuneStrike)) || SpreadDeathKnightDiseases(player, owner, target) ||
+        TryPlateArea(player, owner, player, player, BloodBoil, 10.0f, 2) ||
+        (health < 80.0f && TryCombatSpell(player, target, DeathStrike)))
+        return true;
+
+    return TryPlateArea(player, owner, target, target, HeartStrike, 10.0f, 1) ||
+           TryCombatSpell(player, target, BloodStrike) || TryCombatSpell(player, target, DeathStrike) ||
+           TryCombatSpell(player, target, DeathCoil) || RecoverDeathKnightRunes(player, target);
+}
+
+bool UseFrostDeathKnightAction(Player& player, Player& owner, Unit& target)
+{
+    if (DeathKnightInterrupt(player, target) || DeathKnightDefense(player, target))
+        return true;
+
+    bool const freeBlast = player.HasAura(FreezingFog);
+    if ((freeBlast && TryPlateArea(player, owner, target, target, HowlingBlast, 10.0f, 1)) ||
+        (player.HasAura(KillingMachine) && TryCombatSpell(player, target, FrostStrike)) ||
+        MaintainDeathKnightDiseases(player, target))
+        return true;
+
+    if (!player.IsWithinMeleeRange(&target))
+        return TryCombatSpell(player, target, IcyTouch);
+
+    if ((player.GetPowerPct(POWER_RUNIC_POWER) >= 80.0f && TryCombatSpell(player, target, FrostStrike)) ||
+        SpreadDeathKnightDiseases(player, owner, target) ||
+        TryPlateArea(player, owner, target, target, HowlingBlast, 10.0f, 3) ||
+        TryCombatSpell(player, target, Obliterate) ||
+        TryPlateArea(player, owner, player, player, BloodBoil, 10.0f, 3))
+        return true;
+
+    return TryCombatSpell(player, target, BloodStrike) || TryCombatSpell(player, target, FrostStrike) ||
+           (!player.HasSpell(Obliterate) && TryCombatSpell(player, target, DeathStrike)) ||
+           (!player.HasSpell(FrostStrike) && TryCombatSpell(player, target, DeathCoil)) ||
+           RecoverDeathKnightRunes(player, target);
+}
+
+bool RaiseUnholyGhoul(Player& player)
+{
+    if (Pet* ghoul = player.GetPet(); ghoul && !ghoul->IsAlive())
+    {
+        player.RemovePet(ghoul, PET_SAVE_AS_DELETED);
+        return true;
+    }
+
+    if (!ReadySpell(player, RaiseDead) || player.GetGuardianPet())
+        return false;
+
+    // Raise Dead delegates Corpse Dust consumption to a separate spell when no corpse is available.
+    SpellInfo const* reagent = sSpellMgr->GetSpellInfo(RaiseDeadReagent);
+    return reagent && EnsureSpellReagents(player, *reagent) && TryCombatSpell(player, player, RaiseDead);
+}
+
+bool PrepareUnholyDeathKnight(Player& player)
+{
+    return MaintainSelfBuff(player, { BoneShield }) ||
+           (player.HasAura(MasterOfGhouls) && RaiseUnholyGhoul(player));
+}
+
+bool UseUnholyDeathKnightAction(Player& player, Player& owner, Unit& target)
+{
+    if (DeathKnightInterrupt(player, target) || DeathKnightDefense(player, target) ||
+        (player.GetHealthPct() < 70.0f && target.GetVictim() == &player && MaintainSelfBuff(player, { BoneShield })))
+        return true;
+
+    bool const durable = DurableEnemy(player, target);
+    if ((durable && RaiseUnholyGhoul(player)) || MaintainDeathKnightDiseases(player, target))
+        return true;
+
+    if (durable && TryCombatSpell(player, target, SummonGargoyle))
+        return true;
+
+    if (Guardian* ghoul = player.GetGuardianPet(); durable && ghoul && ghoul->IsAlive() &&
+        ghoul->GetVictim() == &target && !ghoul->HasAura(GhoulFrenzy) && TryCombatSpell(player, *ghoul, GhoulFrenzy))
+        return true;
+
+    if ((player.GetPowerPct(POWER_RUNIC_POWER) >= 80.0f && TryCombatSpell(player, target, DeathCoil)) ||
+        SpreadDeathKnightDiseases(player, owner, target) || TryGroundDamage(player, owner, target, DeathAndDecay))
+        return true;
+
+    if (!player.IsWithinMeleeRange(&target))
+        return TryCombatSpell(player, target, DeathCoil) || TryCombatSpell(player, target, IcyTouch);
+
+    if (player.GetHealthPct() < 50.0f && TryCombatSpell(player, target, DeathStrike))
+        return true;
+
+    return TryCombatSpell(player, target, ScourgeStrike) ||
+           TryPlateArea(player, owner, player, player, BloodBoil, 10.0f, 3) ||
+           TryCombatSpell(player, target, BloodStrike) || TryCombatSpell(player, target, DeathCoil) ||
+           (!player.HasSpell(ScourgeStrike) && TryCombatSpell(player, target, DeathStrike)) ||
+           RecoverDeathKnightRunes(player, target);
+}
+
 struct CombatBehavior
 {
     Unit* (*Select)(Player&, Player&);
@@ -1949,6 +2336,18 @@ CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build)
         CombatBehavior{ SelectDamageTarget, PrepareStealthRogue, UseAssassinationAction, PositionRetribution },
         CombatBehavior{ SelectDamageTarget, PrepareRoguePoisons, UseCombatRogueAction, PositionRetribution },
         CombatBehavior{ SelectDamageTarget, PrepareStealthRogue, UseSubtletyAction, PositionRetribution }
+    };
+    static constexpr std::array warrior
+    {
+        CombatBehavior{ SelectDamageTarget, nullptr, UseArmsWarriorAction, PositionRetribution },
+        CombatBehavior{ SelectDamageTarget, nullptr, UseFuryWarriorAction, PositionRetribution },
+        CombatBehavior{ SelectTankTarget, nullptr, UseProtectionWarriorAction, PositionTank }
+    };
+    static constexpr std::array deathKnight
+    {
+        CombatBehavior{ SelectTankTarget, nullptr, UseBloodDeathKnightAction, PositionTank },
+        CombatBehavior{ SelectDamageTarget, nullptr, UseFrostDeathKnightAction, PositionRetribution },
+        CombatBehavior{ SelectDamageTarget, PrepareUnholyDeathKnight, UseUnholyDeathKnightAction, PositionRetribution }
     };
     static constexpr CombatBehavior bear
     {
@@ -1989,6 +2388,12 @@ CombatBehavior const& GetCombatBehavior(BotTalentBuild const& build)
 
     if (build.Class == CLASS_ROGUE && build.PrimaryTree < rogue.size())
         return rogue[build.PrimaryTree];
+
+    if (build.Class == CLASS_WARRIOR && build.PrimaryTree < warrior.size())
+        return warrior[build.PrimaryTree];
+
+    if (build.Class == CLASS_DEATH_KNIGHT && build.PrimaryTree < deathKnight.size())
+        return deathKnight[build.PrimaryTree];
 
     if (build.Class == CLASS_WARLOCK && build.PrimaryTree < warlock.size())
         return warlock[build.PrimaryTree];
@@ -2285,8 +2690,9 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
         return;
 
     bool const healingPriest = behavior.Style == CombatStyle::Healing && build.Class == CLASS_PRIEST;
+    bool const usesGuardian = player.GetGuardianPet() && (healingPriest || build.Class == CLASS_DEATH_KNIGHT);
     if (now >= state.NextPetCommandCheck &&
-        (behavior.Style == CombatStyle::Ranged || (healingPriest && player.GetGuardianPet())))
+        (behavior.Style == CombatStyle::Ranged || usesGuardian))
     {
         state.NextPetCommandCheck = now + Seconds{1};
         Unit* petTarget = healingPriest ? SelectDamageTarget(player, owner) : target;

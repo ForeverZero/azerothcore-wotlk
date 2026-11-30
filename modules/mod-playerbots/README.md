@@ -104,6 +104,17 @@ with heal-over-time effects, Swiftmend for urgent damage, and Wild Growth when s
 Balance druids attack from range in Moonkin Form and use Starfire during Lunar Eclipse and Wrath during Solar
 Eclipse. Druids use spells available at their level while leveling into these forms and rotations.
 
+Arms warriors keep Rend on durable targets and use Overpower, Mortal Strike, Sudden Death and Execute.
+Fury warriors use Bloodthirst, Whirlwind, Bloodsurge and their offensive cooldowns. Protection warriors
+taunt enemies attacking allies, use Shield Slam and Revenge for threat, and use defensive cooldowns
+when under pressure. All three use learned gap closers, interrupts and rage spenders as their stance allows.
+
+Blood death knights tank in Frost Presence, taunt or pull enemies off allies, and use Death Strike,
+Rune Strike and defensive cooldowns. Frost DPS uses Obliterate, Frost Strike, Killing Machine and Rime.
+Unholy DPS uses Scourge Strike and Death Coil, keeps a ghoul when it learns Master of Ghouls, and summons
+a gargoyle against durable enemies. Death knights maintain their own diseases, spread them only on safe
+packs, and use learned strikes while leveling into their full rotations.
+
 A bot goes offline when it is removed from the group. All bots you created go offline when you log out, leave your
 group, or the group disbands. The characters and their group memberships are held in memory.
 
