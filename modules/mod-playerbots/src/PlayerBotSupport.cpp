@@ -24,6 +24,7 @@
 #include "Random.h"
 #include "SharedDefines.h"
 #include "Spell.h"
+#include "SpellAuraEffects.h"
 #include "SpellAuras.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
@@ -3293,7 +3294,7 @@ void AddCircle(std::vector<GroundHazard>& hazards, Position const& position, flo
     hazards.push_back({ position, position, radius + 1.0f });
 }
 
-void AddTelegraph(std::vector<GroundHazard>& hazards, Creature const& caster, Spell const& cast)
+void AddTelegraph(std::vector<GroundHazard>& hazards, Creature& caster, Spell const& cast)
 {
     SpellInfo const& spell = *cast.GetSpellInfo();
     if (spell.IsPositive() || cast.getState() == SPELL_STATE_FINISHED)
@@ -3516,10 +3517,10 @@ void PlanToxinCleanse(Player& player, EncounterPlan& plan)
     if ((!toxin && !bile) || !group)
         return;
 
-    Player const* nearest = nullptr;
+    Player* nearest = nullptr;
     float distance = 45.0f;
     for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
-        if (Player const* member = ref->GetSource(); member && member != &player && member->IsAlive() &&
+        if (Player* member = ref->GetSource(); member && member != &player && member->IsAlive() &&
             player.IsWithinDistInMap(member, distance) &&
             HasEncounterAura(*member, toxin ? BurningBile : ParalyticToxin))
         {
