@@ -834,6 +834,18 @@ bool InitBot(Player& bot, uint8 level, BotTalentBuild const& build)
     }
 
     RestockBotRanged(bot, build);
+
+    if (bot.IsSitState())
+        bot.SetStandState(UNIT_STAND_STATE_STAND);
+
+    if (!bot.IsInCombat() && !bot.duel && !bot.IsMounted() && !bot.GetVehicle() &&
+        !bot.IsInFlight() && !bot.IsNonMeleeSpellCast(false))
+        PlayerBots::UpdateClassMode(bot, build, false, true);
+
+    // Equipment and forms can alter maximum health and mana after the level update.
+    bot.SetFullHealth();
+    bot.SetPower(POWER_MANA, bot.GetMaxPower(POWER_MANA));
+    bot.SetPower(POWER_ENERGY, bot.GetMaxPower(POWER_ENERGY));
     return true;
 }
 

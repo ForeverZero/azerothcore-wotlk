@@ -3015,10 +3015,13 @@ bool BuffNearbyParty(Player& caster)
     return false;
 }
 
-bool UpdateClassMode(Player& player, BotTalentBuild const& build, bool fighting)
+bool UpdateClassMode(Player& player, BotTalentBuild const& build, bool fighting, bool initializing)
 {
     bool const casterDruidDuel = build.Class == CLASS_DRUID && build.Role == BotRole::Healer && HasActiveDuel(player);
     uint32 const spell = casterDruidDuel ? 0 : PreferredMode(player, build, fighting);
+    if (initializing && spell)
+        return !player.HasAura(spell) && player.CastSpell(&player, spell, true) == SPELL_CAST_OK;
+
     if (spell && (player.HasAura(spell) || player.HasSpellCooldown(spell)))
         return false;
 
