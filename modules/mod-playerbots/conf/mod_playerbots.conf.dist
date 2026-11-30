@@ -1,12 +1,12 @@
 [worldserver]
 
-# PlayerBots.DamageMultiplier.Level20
+# PlayerBots.DamageMultiplier.Level1
 # PlayerBots.DamageMultiplier.Level80
-#     Damage factors for bots and their controlled units attacking PvE creatures.
-#     The factor is interpolated between levels 20 and 80. At level 1, only a
-#     quarter of the level-20 bonus applies. The level-80 factor applies above 80.
+#     Damage factors for registered bots and their pets attacking PvE creatures.
+#     The factor is interpolated between levels 1 and 80. The level-80 factor
+#     applies above 80.
 #     The factors apply before the core resolves mitigation and combat logging.
 #     Set both factors to 1 to disable the bonus.
 #     Range: 1.0 to 10.0. Invalid values fall back to the defaults below.
-PlayerBots.DamageMultiplier.Level20 = 5.0
-PlayerBots.DamageMultiplier.Level80 = 1.25
+PlayerBots.DamageMultiplier.Level1 = 3.0
+PlayerBots.DamageMultiplier.Level80 = 1.5

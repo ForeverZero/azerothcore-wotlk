@@ -58,12 +58,15 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -149,6 +152,18 @@ struct LfgPremade
 std::unordered_map<ObjectGuid, PartyBots> BotsByOwner;
 std::unordered_map<ObjectGuid, LfgPremade> LfgPremades;
 std::vector<std::unique_ptr<WorldSession>> PendingLogout;
+std::shared_mutex RegisteredBotSessionsMutex;
+std::unordered_set<WorldSession const*> RegisteredBotSessions;
+
+bool IsRegisteredBot(Player const& player)
+{
+    WorldSession const* session = player.GetSession();
+    if (!session || !session->IsTransient() || session->GetPlayer() != &player)
+        return false;
+
+    std::shared_lock lock(RegisteredBotSessionsMutex);
+    return RegisteredBotSessions.contains(session);
+}
 
 PlayerBot* FindOwnedBot(ObjectGuid ownerGuid, ObjectGuid botGuid)
 {
@@ -438,6 +453,10 @@ bool AddBot(ChatHandler& handler, ClassName const* requestedClass, BotRole role)
     PartyBots& party = BotsByOwner[ownerGuid];
     party.GroupGuid = group->GetGUID();
     party.Members.emplace_back(std::move(session), *build);
+    {
+        std::unique_lock lock(RegisteredBotSessionsMutex);
+        RegisteredBotSessions.insert(party.Members.back().Session.get());
+    }
     group->BroadcastGroupUpdate();
     handler.PSendSysMessage("PlayerBots: {} ({} {}) joined your group.", name, build->Name, className->English);
     return true;
@@ -1081,6 +1100,15 @@ void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now
     PlayerBots::UpdateCombat(player, *owner, *bot.Build, target, bot.CombatState, now);
 }
 
+void QueueBotLogout(std::unique_ptr<WorldSession> session)
+{
+    {
+        std::unique_lock lock(RegisteredBotSessionsMutex);
+        RegisteredBotSessions.erase(session.get());
+    }
+    PendingLogout.push_back(std::move(session));
+}
+
 void QueueOwnerLogout(ObjectGuid owner)
 {
     auto party = BotsByOwner.extract(owner);
@@ -1088,7 +1116,7 @@ void QueueOwnerLogout(ObjectGuid owner)
         return;
 
     for (PlayerBot& bot : party.mapped().Members)
-        PendingLogout.push_back(std::move(bot.Session));
+        QueueBotLogout(std::move(bot.Session));
 }
 
 void LogOutPendingBots()
@@ -1352,7 +1380,7 @@ public:
             if (party->second.ReturningFromLfg)
                 return;
 
-            PendingLogout.push_back(std::move(removed->Session));
+            QueueBotLogout(std::move(removed->Session));
             members.erase(removed);
             if (members.empty())
                 BotsByOwner.erase(party);
@@ -1390,8 +1418,8 @@ public:
 
 struct BotDamageSettings
 {
-    float Level20 = 5.0f;
-    float Level80 = 1.25f;
+    float Level1 = 3.0f;
+    float Level80 = 1.5f;
 };
 
 std::atomic<BotDamageSettings> BotDamageScale{ BotDamageSettings{} };
@@ -1437,16 +1465,19 @@ private:
         if (damage <= 0 || !attacker || !target || !target->IsCreature() || !attacker->IsInWorld())
             return;
 
-        Player const* bot = attacker->GetAffectingPlayer();
-        if (!bot || !bot->GetSession()->IsTransient() || attacker->GetMap()->IsBattlegroundOrArena() ||
+        // Identify player attacks directly. Only a creature's actual owner can qualify it for scaling.
+        Player const* bot = attacker->ToPlayer();
+        if (!bot && attacker->IsCreature() && !attacker->GetCharmerGUID())
+            if (Unit const* owner = attacker->GetOwner())
+                bot = owner->ToPlayer();
+
+        if (!bot || !IsRegisteredBot(*bot) || attacker->GetMap()->IsBattlegroundOrArena() ||
             target->GetAffectingPlayer() || !attacker->IsValidAttackTarget(target))
             return;
 
         BotDamageSettings const scale = BotDamageScale.load(std::memory_order_relaxed);
-        float const level = bot->GetLevel();
-        float const multiplier = level < 20.0f
-            ? std::lerp(1.0f + (scale.Level20 - 1.0f) * 0.25f, scale.Level20, (level - 1.0f) / 19.0f)
-            : std::lerp(scale.Level20, scale.Level80, std::min((level - 20.0f) / 60.0f, 1.0f));
+        float const level = std::clamp(float(bot->GetLevel()), 1.0f, 80.0f);
+        float const multiplier = std::lerp(scale.Level1, scale.Level80, (level - 1.0f) / 79.0f);
         double const scaled = std::round(damage * double(multiplier));
         // Leave room for later critical-hit and damage calculations in the core.
         if (scaled <= std::numeric_limits<Damage>::max() / 4)
@@ -1463,7 +1494,7 @@ public:
     void OnAfterConfigLoad(bool) override
     {
         BotDamageSettings const defaults;
-        BotDamageScale.store({ ReadBotDamageMultiplier("PlayerBots.DamageMultiplier.Level20", defaults.Level20),
+        BotDamageScale.store({ ReadBotDamageMultiplier("PlayerBots.DamageMultiplier.Level1", defaults.Level1),
                                ReadBotDamageMultiplier("PlayerBots.DamageMultiplier.Level80", defaults.Level80) },
                              std::memory_order_relaxed);
     }
