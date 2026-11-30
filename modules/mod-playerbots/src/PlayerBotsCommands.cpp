@@ -19,6 +19,7 @@
 #include "Chat.h"
 #include "CommandScript.h"
 #include "Common.h"
+#include "Config.h"
 #include "Creature.h"
 #include "DBCStores.h"
 #include "GameTime.h"
@@ -28,6 +29,7 @@
 #include "GroupScript.h"
 #include "Item.h"
 #include "LFGMgr.h"
+#include "Log.h"
 #include "Map.h"
 #include "MotionMaster.h"
 #include "MoveSpline.h"
@@ -46,12 +48,15 @@
 #include "SpellMgr.h"
 #include "TC9Sidecar.h"
 #include "Trainer.h"
+#include "UnitScript.h"
 #include "WorldScript.h"
 #include "WorldSession.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
@@ -1383,10 +1388,85 @@ public:
     }
 };
 
+struct BotDamageSettings
+{
+    float Level20 = 5.0f;
+    float Level80 = 1.25f;
+};
+
+std::atomic<BotDamageSettings> BotDamageScale{ BotDamageSettings{} };
+
+float ReadBotDamageMultiplier(char const* key, float fallback)
+{
+    float const value = sConfigMgr->GetOption<float>(key, fallback);
+    if (std::isfinite(value) && value >= 1.0f && value <= 10.0f)
+        return value;
+
+    LOG_ERROR("module.playerbots", "{} must be between 1 and 10. Using {}.", key, fallback);
+    return fallback;
+}
+
+class PlayerBotsDamage final : public UnitScript
+{
+public:
+    PlayerBotsDamage() : UnitScript("PlayerBotsDamage", true,
+        { UNITHOOK_MODIFY_MELEE_DAMAGE, UNITHOOK_MODIFY_SPELL_DAMAGE_TAKEN,
+          UNITHOOK_MODIFY_PERIODIC_DAMAGE_AURAS_TICK }) { }
+
+    void ModifyMeleeDamage(Unit* target, Unit* attacker, uint32& damage) override
+    {
+        ScaleDamage(target, attacker, damage);
+    }
+
+    void ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage, SpellInfo const*) override
+    {
+        ScaleDamage(target, attacker, damage);
+    }
+
+    void ModifyPeriodicDamageAurasTick(Unit* target, Unit* attacker, uint32& damage, SpellInfo const* spell) override
+    {
+        // The core also calls this hook for periodic healing.
+        if (spell && !spell->IsPositive() && !spell->HasAura(SPELL_AURA_PERIODIC_DAMAGE_PERCENT))
+            ScaleDamage(target, attacker, damage);
+    }
+
+private:
+    template <typename Damage>
+    static void ScaleDamage(Unit const* target, Unit const* attacker, Damage& damage)
+    {
+        if (damage <= 0 || !attacker || !target || !target->IsCreature() || !attacker->IsInWorld())
+            return;
+
+        Player const* bot = attacker->GetAffectingPlayer();
+        if (!bot || !bot->GetSession()->IsTransient() || attacker->GetMap()->IsBattlegroundOrArena() ||
+            target->GetAffectingPlayer() || !attacker->IsValidAttackTarget(target))
+            return;
+
+        BotDamageSettings const scale = BotDamageScale.load(std::memory_order_relaxed);
+        float const level = bot->GetLevel();
+        float const multiplier = level < 20.0f
+            ? std::lerp(1.0f + (scale.Level20 - 1.0f) * 0.25f, scale.Level20, (level - 1.0f) / 19.0f)
+            : std::lerp(scale.Level20, scale.Level80, std::min((level - 20.0f) / 60.0f, 1.0f));
+        double const scaled = std::round(damage * double(multiplier));
+        // Leave room for later critical-hit and damage calculations in the core.
+        if (scaled <= std::numeric_limits<Damage>::max() / 4)
+            damage = static_cast<Damage>(scaled);
+    }
+};
+
 class PlayerBotsWorldEvents final : public WorldScript
 {
 public:
-    PlayerBotsWorldEvents() : WorldScript("PlayerBotsWorldEvents", { WORLDHOOK_ON_UPDATE, WORLDHOOK_ON_SHUTDOWN }) { }
+    PlayerBotsWorldEvents() : WorldScript("PlayerBotsWorldEvents",
+        { WORLDHOOK_ON_AFTER_CONFIG_LOAD, WORLDHOOK_ON_UPDATE, WORLDHOOK_ON_SHUTDOWN }) { }
+
+    void OnAfterConfigLoad(bool) override
+    {
+        BotDamageSettings const defaults;
+        BotDamageScale.store({ ReadBotDamageMultiplier("PlayerBots.DamageMultiplier.Level20", defaults.Level20),
+                               ReadBotDamageMultiplier("PlayerBots.DamageMultiplier.Level80", defaults.Level80) },
+                             std::memory_order_relaxed);
+    }
 
     // Group hooks can run while the group is unlinking members or being deleted.
     void OnUpdate(uint32) override
@@ -1687,5 +1767,6 @@ void Addmod_playerbotsScripts()
     new PlayerBotsCommands();
     new PlayerBotsOwnerEvents();
     new PlayerBotsGroupEvents();
+    new PlayerBotsDamage();
     new PlayerBotsWorldEvents();
 }

@@ -710,6 +710,7 @@ namespace lfg
 
         if (!isRaid && joinData.result == LFG_JOIN_OK)
         {
+            bool const enforceDeserter = sWorld->getBoolConfig(CONFIG_LFG_CAST_DESERTER);
             // Check player or group member restrictions
             if (!player->GetSession()->HasPermission(rbac::RBAC_PERM_JOIN_DUNGEON_FINDER))
             {
@@ -719,7 +720,7 @@ namespace lfg
             {
                 joinData.result = LFG_JOIN_USING_BG_SYSTEM;
             }
-            else if (player->HasAura(LFG_SPELL_DUNGEON_DESERTER))
+            else if (enforceDeserter && player->HasAura(LFG_SPELL_DUNGEON_DESERTER))
             {
                 joinData.result = LFG_JOIN_DESERTER;
             }
@@ -743,7 +744,7 @@ namespace lfg
                             {
                                 joinData.result = LFG_JOIN_PARTY_NOT_MEET_REQS;
                             }
-                            else if (plrg->HasAura(LFG_SPELL_DUNGEON_DESERTER))
+                            else if (enforceDeserter && plrg->HasAura(LFG_SPELL_DUNGEON_DESERTER))
                             {
                                 joinData.result = LFG_JOIN_PARTY_DESERTER;
                             }
@@ -766,7 +767,7 @@ namespace lfg
 
             // Xinef: Check dungeon cooldown only for random dungeons
             // Xinef: Moreover check this only if dungeon is not started, afterwards its obvious that players will have the cooldown
-            if (joinData.result == LFG_JOIN_OK && !isContinue && rDungeonId)
+            if (enforceDeserter && joinData.result == LFG_JOIN_OK && !isContinue && rDungeonId)
             {
                 if (player->HasAura(LFG_SPELL_DUNGEON_COOLDOWN)) // xinef: added !isContinue
                     joinData.result = LFG_JOIN_RANDOM_COOLDOWN;
@@ -1881,14 +1882,12 @@ namespace lfg
 
                 // Add the cooldown spell if queued for a random dungeon
                 // xinef: add aura
-                if ((randomDungeon || selectedRandomLfgDungeon(player->GetGUID())) && !player->HasAura(LFG_SPELL_DUNGEON_COOLDOWN))
+                if (randomDungeon || selectedRandomLfgDungeon(player->GetGUID()))
                 {
                     randomDungeon = true;
-                    // if player is debugging, don't add dungeon cooldown
-                    if (!m_Testing)
-                    {
+                    if (sWorld->getBoolConfig(CONFIG_LFG_CAST_DESERTER) && !m_Testing &&
+                        !player->HasAura(LFG_SPELL_DUNGEON_COOLDOWN))
                         player->AddAura(LFG_SPELL_DUNGEON_COOLDOWN, player);
-                    }
                 }
 
                 if (player->GetMapId() == uint32(dungeon->map))
@@ -2063,12 +2062,12 @@ namespace lfg
                 if (it->second.accept == LFG_ANSWER_PENDING)
                     it->second.accept = LFG_ANSWER_DENY;
 
-        // pussywizard: add cooldown for not accepting (after 40 secs) or declining
-        for (LfgProposalPlayerContainer::iterator it = proposal.players.begin(); it != proposal.players.end(); ++it)
-            if (it->second.accept == LFG_ANSWER_DENY)
-                if (Player* plr = ObjectAccessor::FindPlayer(it->first))
-                    if (Aura* aura = plr->AddAura(LFG_SPELL_DUNGEON_COOLDOWN, plr))
-                        aura->SetDuration(150 * IN_MILLISECONDS);
+        if (sWorld->getBoolConfig(CONFIG_LFG_CAST_DESERTER))
+            for (auto const& [guid, member] : proposal.players)
+                if (member.accept == LFG_ANSWER_DENY)
+                    if (Player* plr = ObjectAccessor::FindPlayer(guid))
+                        if (Aura* aura = plr->AddAura(LFG_SPELL_DUNGEON_COOLDOWN, plr))
+                            aura->SetDuration(150 * IN_MILLISECONDS);
 
         // Mark players/groups to be removed
         LfgGuidSet toRemove;

@@ -1758,9 +1758,9 @@ void Player::ProcessDelayedOperations()
     if (m_DelayedOperations & DELAYED_SAVE_PLAYER)
         SaveToDB(false, false);
 
-    if ((m_DelayedOperations & DELAYED_SPELL_CAST_DESERTER)
-        && !GetAura(26013))
-            CastSpell(this, 26013, true);
+    if ((m_DelayedOperations & DELAYED_SPELL_CAST_DESERTER) &&
+        sWorld->getBoolConfig(CONFIG_BATTLEGROUND_CAST_DESERTER) && !IsDeserter())
+        CastSpell(this, 26013, true);
 
     if (m_DelayedOperations & DELAYED_BG_MOUNT_RESTORE)
     {
@@ -11673,7 +11673,7 @@ void Player::LeaveBattleground(Battleground* bg)
 bool Player::CanJoinToBattleground(Battleground const* bg) const
 {
     // check Deserter debuff
-    if (HasAura(26013))
+    if (sWorld->getBoolConfig(CONFIG_BATTLEGROUND_CAST_DESERTER) && IsDeserter())
         return false;
 
     if (bg->isArena())

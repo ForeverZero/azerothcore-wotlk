@@ -3517,11 +3517,12 @@ DungeonAccessRequirements.LFGLevelDBCOverride = 0
 #
 #    DungeonFinder.CastDeserter
 #
-#        Description: Cast Deserter to player who leave a dungeon prematurely
-#        Default:     1 - (Enabled, Blizzlike)
-#                     0 - (Disabled)
+#        Description: Apply and enforce Dungeon Deserter and the Dungeon Finder cooldown, including after
+#                     leaving a random run early, declining a proposal, or letting a proposal expire.
+#        Default:     0 - (Disabled)
+#                     1 - (Enabled)
 
-DungeonFinder.CastDeserter = 1
+DungeonFinder.CastDeserter = 0
 
 #
 #    DungeonFinder.AllowCompleted
@@ -3798,11 +3799,12 @@ Battleground.PrepTime = 120
 
 #
 #    Battleground.CastDeserter
-#        Description: Cast Deserter spell at players who leave battlegrounds in progress.
-#        Default:     1 - (Enabled)
-#                     0 - (Disabled)
+#        Description: Apply and enforce Battleground Deserter and count leaving a rated arena in progress
+#                     or abandoning a rated arena invitation as a personal loss.
+#        Default:     0 - (Disabled)
+#                     1 - (Enabled)
 
-Battleground.CastDeserter = 1
+Battleground.CastDeserter = 0
 
 #
 #    Battleground.QueueAnnouncer.Enable

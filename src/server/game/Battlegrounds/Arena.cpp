@@ -174,7 +174,7 @@ void Arena::HandleKillPlayer(Player* player, Player* killer)
 
 void Arena::RemovePlayerAtLeave(Player* player)
 {
-    if (isRated() && GetStatus() == STATUS_IN_PROGRESS)
+    if (isRated() && GetStatus() == STATUS_IN_PROGRESS && sWorld->getBoolConfig(CONFIG_BATTLEGROUND_CAST_DESERTER))
     {
         if (auto const& member = Acore::Containers::MapGetValuePtr(m_Players, player->GetGUID()))
         {

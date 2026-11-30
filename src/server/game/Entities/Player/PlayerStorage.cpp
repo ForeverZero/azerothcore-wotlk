@@ -5844,6 +5844,11 @@ void Player::_LoadAuras(PreparedQueryResult result, uint32 timediff)
             ObjectGuid caster_guid = ObjectGuid(fields[0].Get<uint64>());
             ObjectGuid itemGuid = ObjectGuid(fields[1].Get<uint64>());
             uint32 spellid = fields[2].Get<uint32>();
+            if ((spellid == 26013 && !sWorld->getBoolConfig(CONFIG_BATTLEGROUND_CAST_DESERTER)) ||
+                ((spellid == lfg::LFG_SPELL_DUNGEON_DESERTER || spellid == lfg::LFG_SPELL_DUNGEON_COOLDOWN) &&
+                 !sWorld->getBoolConfig(CONFIG_LFG_CAST_DESERTER)))
+                continue;
+
             uint8 effmask = fields[3].Get<uint8>();
             uint8 recalculatemask = fields[4].Get<uint8>();
             uint8 stackcount = fields[5].Get<uint8>();
