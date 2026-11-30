@@ -135,6 +135,16 @@ Bots automatically pass on group loot rolls, including Dungeon Finder and quest 
 Bots accept duel challenges and wait for the normal countdown before attacking their opponent.
 They stop fighting the opponent when the duel ends and resume their normal party behavior.
 
+In PvE, bots move out of hostile persistent areas and recognizable circular spell telegraphs when a route
+is available. Instance strategies can override combat targets, movement and priority actions. Available
+tanks split engaged targets and keep existing assignments where possible.
+
+In Trial of the Crusader, bots prioritize released Snobolds, dodge Fire Bombs, and swap Gormok at two Impale
+stacks when another tank is ready. Tanks split Acidmaw and Dreadscale, and damage dealers favor Acidmaw.
+Bots avoid growing Slime Pools and bring Paralytic Toxin and Burning Bile carriers together. For Icehowl,
+bots pause during Massive Crash and move out of the marked charge path. Hunters can dispel Frothing Rage
+on normal difficulty.
+
 A bot goes offline when it is removed from the group. All bots you created go offline when you log out, leave your
 group, or the group disbands. The characters and their group memberships are held in memory.
 

@@ -4,6 +4,8 @@
 #include "Define.h"
 #include "Duration.h"
 #include "ObjectGuid.h"
+#include "Position.h"
+#include <optional>
 
 class Player;
 
@@ -11,11 +13,20 @@ namespace PlayerBots
 {
 struct BotTalentBuild;
 
+struct BotEncounterDecision
+{
+    ObjectGuid Target;
+    bool Pause = false;
+};
+
 struct BotCombatState
 {
     TimePoint NextPositionCheck{};
     TimePoint NextPetCommandCheck{};
+    TimePoint NextEncounterCheck{};
     ObjectGuid FollowTarget;
+    BotEncounterDecision Encounter;
+    std::optional<Position> MechanicDestination;
 };
 
 bool BuffNearbyParty(Player& caster);
@@ -25,6 +36,8 @@ bool PrepareForCombat(Player& player, BotTalentBuild const& build);
 bool PrepareHunterPet(Player& player, uint32& entry);
 bool ResurrectNearbyParty(Player& player);
 ObjectGuid SelectCombatTarget(Player& player, Player& owner, BotTalentBuild const& build);
+BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBuild const& build,
+    BotCombatState& state, TimePoint now);
 void StopCombatPet(Player& player);
 void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, ObjectGuid target,
     BotCombatState& state, TimePoint now);

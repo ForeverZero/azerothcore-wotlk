@@ -5,13 +5,16 @@
 #include "Corpse.h"
 #include "Creature.h"
 #include "CreatureAI.h"
+#include "DynamicObject.h"
 #include "GridNotifiersImpl.h"
 #include "Group.h"
 #include "GroupReference.h"
+#include "InstanceScript.h"
 #include "ItemTemplate.h"
 #include "LFGMgr.h"
 #include "Map.h"
 #include "MotionMaster.h"
+#include "MoveSpline.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Pet.h"
@@ -225,14 +228,58 @@ Player* AllyUnderAttack(Player const& player, Player const& owner, Unit const& t
     return ally;
 }
 
-Unit* SelectTankTarget(Player& player, Player& owner)
+std::vector<Player const*> EncounterTanks(Player const& player, Player const& anchor)
+{
+    std::vector<Player const*> tanks;
+    if (Group const* group = player.GetGroup())
+        for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+            if (Player const* member = ref->GetSource(); member && member->IsAlive() &&
+                anchor.IsWithinDistInMap(member, CombatAssistRange) && !HasActiveDuel(*member) &&
+                (PartyRole(*member) & lfg::PLAYER_ROLE_TANK))
+                tanks.push_back(member);
+
+    std::ranges::sort(tanks, {}, [](Player const* member) { return member->GetGUID().GetRawValue(); });
+    return tanks;
+}
+
+Unit* AssignTankTarget(Player const& player, std::span<Player const* const> tanks, std::span<Unit* const> targets)
+{
+    std::vector<Player const*> available(tanks.begin(), tanks.end());
+    std::vector<Player const*> assigned(targets.size());
+    for (std::size_t i = 0; i < targets.size(); ++i)
+    {
+        Unit const* victim = targets[i]->GetVictim();
+        auto tank = victim ? std::ranges::find(available, victim->ToPlayer()) : available.end();
+        if (tank != available.end())
+        {
+            assigned[i] = *tank;
+            available.erase(tank);
+        }
+    }
+
+    for (std::size_t i = 0; i < targets.size() && !available.empty(); ++i)
+        if (!assigned[i])
+        {
+            assigned[i] = available.front();
+            available.erase(available.begin());
+        }
+
+    auto const slot = std::ranges::find(assigned, &player);
+    return slot == assigned.end() ? nullptr : targets[slot - assigned.begin()];
+}
+
+Unit* FindTankTarget(Player& player, Player& owner, bool assign)
 {
     Unit* best = nullptr;
+    std::vector<Unit*> enemies;
     auto bestScore = std::tuple(0, false, 0.0f);
     auto consider = [&](Unit& enemy)
     {
         if (!player.IsWithinDistInMap(&enemy, CombatAssistRange))
             return;
+
+        if (assign && enemy.CanHaveThreatList() && std::ranges::find(enemies, &enemy) == enemies.end())
+            enemies.push_back(&enemy);
 
         int priority = enemy.GetVictim() == &player ? 2 : 1;
         if (Player const* ally = AllyUnderAttack(player, owner, enemy))
@@ -261,7 +308,26 @@ Unit* SelectTankTarget(Player& player, Player& owner)
                 player.IsWithinDistInMap(member, CombatAssistRange))
                 VisitOpponents(player, *member, consider);
 
-    return best;
+    if (!assign)
+        return best;
+
+    if (enemies.size() > 1)
+    {
+        auto const tanks = EncounterTanks(player, owner);
+        if (tanks.size() > 1)
+        {
+            std::ranges::sort(enemies, {}, [](Unit const* enemy) { return enemy->GetGUID().GetRawValue(); });
+            if (Unit* assigned = AssignTankTarget(player, tanks, enemies))
+                return assigned;
+        }
+    }
+
+    return nullptr;
+}
+
+Unit* SelectTankTarget(Player& player, Player& owner)
+{
+    return FindTankTarget(player, owner, false);
 }
 
 enum PaladinSpell : uint32
@@ -3187,6 +3253,454 @@ void StopCombatPet(Player& player)
     }
 
     pet->AttackStop();
+}
+
+namespace
+{
+struct GroundHazard
+{
+    Position Start;
+    Position End;
+    float Radius;
+
+    float Clearance(Position const& point) const
+    {
+        if (std::abs(point.GetPositionZ() - Start.GetPositionZ()) > 6.0f)
+            return 100.0f;
+
+        float const dx = End.GetPositionX() - Start.GetPositionX();
+        float const dy = End.GetPositionY() - Start.GetPositionY();
+        float const x = point.GetPositionX() - Start.GetPositionX();
+        float const y = point.GetPositionY() - Start.GetPositionY();
+        float const length = dx * dx + dy * dy;
+        float const t = length > 0.0f ? std::clamp((x * dx + y * dy) / length, 0.0f, 1.0f) : 0.0f;
+        return std::hypot(x - dx * t, y - dy * t) - Radius;
+    }
+};
+
+struct EncounterPlan
+{
+    std::vector<GroundHazard> Hazards;
+    Unit* Target = nullptr;
+    bool Taunt = false;
+    bool Hold = false;
+    uint32 PrioritySpell = 0;
+    std::optional<Position> MoveTo;
+};
+
+void AddCircle(std::vector<GroundHazard>& hazards, Position const& position, float radius)
+{
+    hazards.push_back({ position, position, radius + 1.0f });
+}
+
+void AddTelegraph(std::vector<GroundHazard>& hazards, Creature const& caster, Spell const& cast)
+{
+    SpellInfo const& spell = *cast.GetSpellInfo();
+    if (spell.IsPositive() || cast.getState() == SPELL_STATE_FINISHED)
+        return;
+
+    for (SpellEffectInfo const& effect : spell.Effects)
+    {
+        if (!(effect.IsEffect(SPELL_EFFECT_SCHOOL_DAMAGE) || effect.IsEffect(SPELL_EFFECT_PERSISTENT_AREA_AURA) ||
+              effect.IsEffect(SPELL_EFFECT_WEAPON_DAMAGE) || effect.IsEffect(SPELL_EFFECT_WEAPON_PERCENT_DAMAGE)))
+            continue;
+
+        float const radius = effect.CalcRadius(&caster);
+        if (radius <= 0.0f || radius > 30.0f)
+            continue;
+
+        for (SpellImplicitTargetInfo const& target : { effect.TargetA, effect.TargetB })
+        {
+            if (target.GetSelectionCategory() != TARGET_SELECT_CATEGORY_AREA ||
+                target.GetCheckType() != TARGET_CHECK_ENEMY)
+                continue;
+
+            Position const* center = nullptr;
+            switch (target.GetReferenceType())
+            {
+                case TARGET_REFERENCE_TYPE_CASTER: center = &caster; break;
+                case TARGET_REFERENCE_TYPE_SRC:
+                    center = cast.m_targets.HasSrc() ? cast.m_targets.GetSrcPos() : &caster;
+                    break;
+                case TARGET_REFERENCE_TYPE_DEST:
+                    if (cast.m_targets.HasDst())
+                        center = cast.m_targets.GetDstPos();
+                    else
+                        center = cast.m_targets.GetUnitTarget();
+                    break;
+                case TARGET_REFERENCE_TYPE_TARGET: center = cast.m_targets.GetUnitTarget(); break;
+                default: break;
+            }
+
+            if (center)
+                AddCircle(hazards, *center, radius);
+
+            break;
+        }
+    }
+}
+
+void CollectHazards(Player& player, EncounterPlan& plan)
+{
+    auto collect = [&](WorldObject* object)
+    {
+        if (!player.IsWithinDistInMap(object, 48.0f))
+            return;
+
+        if (Creature* creature = object->ToCreature(); creature && creature->IsAlive() &&
+            !creature->GetAffectingPlayer() && player.IsValidAttackTarget(creature))
+        {
+            for (CurrentSpellTypes type : { CURRENT_GENERIC_SPELL, CURRENT_CHANNELED_SPELL })
+                if (Spell const* spell = creature->GetCurrentSpell(type))
+                    AddTelegraph(plan.Hazards, *creature, *spell);
+        }
+        else if (DynamicObject* ground = object->ToDynObject())
+        {
+            Unit const* caster = ground->GetCaster();
+            SpellInfo const* spell = sSpellMgr->GetSpellInfo(ground->GetSpellId());
+            if (caster && spell && !spell->IsPositive() && !caster->GetAffectingPlayer() &&
+                caster->_IsValidAttackTarget(&player, spell, ground) && ground->GetRadius() > 0.0f)
+                AddCircle(plan.Hazards, ground->GetPosition(), ground->GetRadius());
+        }
+    };
+    Acore::WorldObjectWorker<decltype(collect)> worker(&player, collect,
+        GRID_MAP_TYPE_MASK_CREATURE | GRID_MAP_TYPE_MASK_DYNAMICOBJECT);
+    Cell::VisitObjects(&player, worker, 48.0f);
+}
+
+float HazardClearance(Position const& position, std::vector<GroundHazard> const& hazards)
+{
+    float clearance = 100.0f;
+    for (GroundHazard const& hazard : hazards)
+        clearance = std::min(clearance, hazard.Clearance(position));
+
+    return clearance;
+}
+
+std::optional<Position> EscapeHazards(Player& player, std::vector<GroundHazard> const& hazards)
+{
+    Position const& origin = player.GetPosition();
+    float const current = HazardClearance(origin, hazards);
+    float bestScore = current < 0.0f ? current : 0.0f;
+    std::optional<Position> best;
+    for (float distance : { 5.0f, 10.0f, 16.0f, 24.0f, 32.0f })
+    {
+        for (uint8 step = 0; step < 16; ++step)
+        {
+            Position candidate = origin;
+            player.MovePositionToFirstCollision(candidate, distance, float(step) * float(M_PI) / 8.0f);
+            float const travelled = origin.GetExactDist2d(candidate);
+            if (travelled < 2.0f || std::abs(candidate.GetPositionZ() - origin.GetPositionZ()) > 3.0f)
+                continue;
+
+            float const clearance = HazardClearance(candidate, hazards);
+            Position const midpoint((origin.GetPositionX() + candidate.GetPositionX()) * 0.5f,
+                (origin.GetPositionY() + candidate.GetPositionY()) * 0.5f,
+                (origin.GetPositionZ() + candidate.GetPositionZ()) * 0.5f);
+            if (HazardClearance(midpoint, hazards) < std::min(current, -1.0f))
+                continue;
+
+            float const score = clearance >= 0.0f ? 50.0f - travelled + std::min(clearance, 3.0f) : clearance;
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = candidate;
+            }
+        }
+
+        if (bestScore > 0.0f)
+            break;
+    }
+
+    return best;
+}
+
+bool MoveForEncounter(Player& player, BotCombatState& state, EncounterPlan const& plan)
+{
+    if (player.IsImmobilizedState())
+        return false;
+
+    auto* motion = player.GetMotionMaster();
+    bool const movingForMechanic = state.MechanicDestination &&
+        motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == POINT_MOTION_TYPE && !player.movespline->Finalized();
+    if (movingForMechanic && HazardClearance(*state.MechanicDestination, plan.Hazards) >= 0.0f)
+        return true;
+
+    bool const unsafe = HazardClearance(player.GetPosition(), plan.Hazards) < 0.0f;
+    auto destination = unsafe ? EscapeHazards(player, plan.Hazards) : plan.MoveTo;
+    if (!destination || (!unsafe && HazardClearance(*destination, plan.Hazards) < 0.0f))
+    {
+        state.MechanicDestination.reset();
+        if (movingForMechanic)
+            motion->MovementExpiredOnSlot(MOTION_SLOT_ACTIVE);
+
+        return false;
+    }
+
+    state.MechanicDestination = destination;
+    player.InterruptNonMeleeSpells(false);
+    motion->MovePoint(CombatPositionPoint, *destination, FORCED_MOVEMENT_RUN, 0.0f, true, false);
+    return true;
+}
+
+bool TauntAssignedTarget(Player& player, Unit& target)
+{
+    Unit* victim = target.GetVictim();
+    if (!victim || victim == &player || player.IsNonMeleeSpellCast(false))
+        return false;
+
+    switch (player.getClass())
+    {
+        case CLASS_WARRIOR: return TryCombatSpell(player, target, Taunt);
+        case CLASS_DRUID: return TryCombatSpell(player, target, Growl);
+        case CLASS_DEATH_KNIGHT: return TryCombatSpell(player, target, DarkCommand);
+        case CLASS_PALADIN:
+            return TryCombatSpell(player, target, HandOfReckoning) ||
+                   (victim->ToPlayer() && TryCombatSpell(player, *victim, RighteousDefense));
+        default: return false;
+    }
+}
+
+constexpr uint32 TrialOfTheCrusader = 649;
+constexpr uint32 NorthrendBeasts = 0;
+constexpr uint32 GormokData = 5;
+constexpr uint32 DreadscaleData = 6;
+constexpr uint32 AcidmawData = 7;
+constexpr uint32 IcehowlData = 8;
+constexpr uint32 SnoboldEntry = 34800;
+constexpr uint32 FireBombEntry = 34854;
+constexpr uint32 SlimePoolEntry = 35176;
+constexpr uint32 IcehowlStalkerEntry = 35062;
+constexpr uint32 GormokImpale = 66331;
+constexpr uint32 SlimePoolAura = 66882;
+constexpr uint32 ParalyticToxin = 66823;
+constexpr uint32 BurningBile = 66869;
+constexpr uint32 FrothingRage = 66759;
+constexpr uint32 TranquilizingShot = 19801;
+
+bool HasEncounterAura(Unit const& unit, uint32 first)
+{
+    return unit.HasAura(sSpellMgr->GetSpellIdForDifficulty(first, &unit)) || unit.HasAura(first);
+}
+
+uint8 ImpaleStacks(Player const& tank)
+{
+    Aura const* aura = tank.GetAura(sSpellMgr->GetSpellIdForDifficulty(GormokImpale, &tank));
+    if (!aura)
+        aura = tank.GetAura(GormokImpale);
+
+    return aura ? aura->GetStackAmount() : 0;
+}
+
+Player const* GormokTank(Player const& player, Player const& owner, Unit const& gormok)
+{
+    auto const tanks = EncounterTanks(player, owner);
+    Unit const* victim = gormok.GetVictim();
+    Player const* current = victim ? victim->ToPlayer() : nullptr;
+    auto const holding = std::ranges::find(tanks, current);
+    if (holding != tanks.end() && ImpaleStacks(**holding) < 2)
+        return *holding;
+
+    auto const best = std::ranges::min_element(tanks, {}, [](Player const* tank) { return ImpaleStacks(*tank); });
+    if (best == tanks.end())
+        return &player;
+
+    return holding != tanks.end() && ImpaleStacks(**holding) <= ImpaleStacks(**best) ? *holding : *best;
+}
+
+void PlanToxinCleanse(Player& player, EncounterPlan& plan)
+{
+    bool const toxin = HasEncounterAura(player, ParalyticToxin);
+    bool const bile = HasEncounterAura(player, BurningBile);
+    Group const* group = player.GetGroup();
+    if ((!toxin && !bile) || !group)
+        return;
+
+    Player const* nearest = nullptr;
+    float distance = 45.0f;
+    for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+        if (Player const* member = ref->GetSource(); member && member != &player && member->IsAlive() &&
+            player.IsWithinDistInMap(member, distance) &&
+            HasEncounterAura(*member, toxin ? BurningBile : ParalyticToxin))
+        {
+            nearest = member;
+            distance = player.GetExactDist(member->GetPosition());
+        }
+
+    if (!nearest)
+        return;
+
+    plan.Hold = true;
+    if (distance > 6.0f)
+    {
+        Position destination = nearest->GetPosition();
+        nearest->MovePosition(destination, 3.0f, nearest->GetRelativeAngle(&player));
+        plan.MoveTo = destination;
+    }
+}
+
+void PlanNorthrendBeasts(Player& player, Player& owner, BotTalentBuild const& build, EncounterPlan& plan)
+{
+    InstanceScript* instance = player.GetInstanceScript();
+    if (!instance || instance->GetBossState(NorthrendBeasts) != IN_PROGRESS)
+        return;
+
+    Creature* icehowl = instance->GetCreature(IcehowlData);
+    Creature* snobold = nullptr;
+    Creature* chargeMarker = nullptr;
+    auto scan = [&](WorldObject* object)
+    {
+        Creature* creature = object->ToCreature();
+        if (!creature || !creature->IsAlive())
+            return;
+
+        switch (creature->GetEntry())
+        {
+            case FireBombEntry:
+                if (creature->HasAura(66318))
+                    AddCircle(plan.Hazards, creature->GetPosition(), 5.0f);
+                break;
+            case SlimePoolEntry:
+                if (AuraEffect const* growth = creature->GetAuraEffect(SlimePoolAura, EFFECT_0))
+                    AddCircle(plan.Hazards, creature->GetPosition(),
+                        std::min(20.0f, 2.0f + 0.3f * float(growth->GetTickNumber() + 1)));
+                break;
+            case SnoboldEntry:
+                if (Spell const* cast = creature->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+                    cast && cast->GetSpellInfo()->Id == 66313 && cast->m_targets.GetUnitTarget())
+                    AddCircle(plan.Hazards, cast->m_targets.GetUnitTarget()->GetPosition(), 8.0f);
+
+                if (creature->IsInCombat() && CanAttack(player, *creature) &&
+                    (!creature->GetVehicleBase() || creature->GetVehicleBase()->IsPlayer()) &&
+                    (!snobold || player.GetExactDistSq(creature->GetPosition()) <
+                                 player.GetExactDistSq(snobold->GetPosition())))
+                    snobold = creature;
+                break;
+            case IcehowlStalkerEntry:
+                if (TempSummon const* summon = creature->ToTempSummon();
+                    icehowl && summon && summon->GetSummonerGUID() == icehowl->GetGUID())
+                    chargeMarker = creature;
+                break;
+            default: break;
+        }
+    };
+    Acore::WorldObjectWorker<decltype(scan)> worker(&player, scan, GRID_MAP_TYPE_MASK_CREATURE);
+    Cell::VisitObjects(&player, worker, 105.0f);
+
+    if (icehowl && icehowl->IsAlive() && icehowl->IsInCombat() && icehowl->HasReactState(REACT_PASSIVE))
+    {
+        plan.Hold = true;
+        if (chargeMarker)
+        {
+            // The stalker marks the frozen aim point, while the charge continues to the wall.
+            Position const center(563.672974f, 139.571f, 393.837006f);
+            float const angle = center.GetAbsoluteAngle(chargeMarker->GetPosition());
+            float const dx = std::cos(angle);
+            float const dy = std::sin(angle);
+            Position const start(center.GetPositionX() - 12.0f * dx, center.GetPositionY() - 12.0f * dy,
+                center.GetPositionZ());
+            Position const end(center.GetPositionX() + 50.0f * dx, center.GetPositionY() + 50.0f * dy,
+                center.GetPositionZ());
+            plan.Hazards.push_back({ start, end, 13.0f });
+        }
+        return;
+    }
+
+    PlanToxinCleanse(player, plan);
+    auto active = [&](uint32 data) -> Unit*
+    {
+        Creature* boss = instance->GetCreature(data);
+        return boss && boss->IsInCombat() && CanAttack(player, *boss) ? boss : nullptr;
+    };
+
+    if (build.Role == BotRole::Healer)
+        return;
+
+    Unit* acidmaw = active(AcidmawData);
+    Unit* dreadscale = active(DreadscaleData);
+    Unit* gormok = active(GormokData);
+    Unit* activeIcehowl = active(IcehowlData);
+    if (activeIcehowl && player.getClass() == CLASS_HUNTER && !player.GetMap()->IsHeroic() &&
+        HasEncounterAura(*activeIcehowl, FrothingRage) && ReadySpell(player, TranquilizingShot))
+    {
+        plan.Target = activeIcehowl;
+        plan.PrioritySpell = TranquilizingShot;
+        return;
+    }
+
+    if (build.Role != BotRole::Tank)
+    {
+        plan.Target = snobold ? snobold : acidmaw ? acidmaw : dreadscale ? dreadscale :
+                      gormok ? gormok : activeIcehowl;
+        return;
+    }
+
+    std::vector<Unit*> bosses;
+    for (Unit* boss : { acidmaw, dreadscale, gormok, activeIcehowl })
+        if (boss)
+            bosses.push_back(boss);
+
+    if (bosses.empty())
+        return;
+
+    if (bosses.size() == 1 && bosses.front() == gormok)
+    {
+        if (GormokTank(player, owner, *gormok) == &player)
+            plan.Target = gormok;
+        else
+        {
+            plan.Target = snobold;
+            plan.Hold |= !snobold;
+        }
+    }
+    else
+    {
+        auto const tanks = EncounterTanks(player, owner);
+        plan.Target = tanks.size() <= 1 ? bosses.front() : AssignTankTarget(player, tanks, bosses);
+        plan.Hold |= !plan.Target;
+    }
+    plan.Taunt = plan.Target && plan.Target != snobold;
+}
+}
+
+BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBuild const& build,
+    BotCombatState& state, TimePoint now)
+{
+    if (now < state.NextEncounterCheck)
+        return state.Encounter;
+
+    state.NextEncounterCheck = now + Milliseconds{250};
+    EncounterPlan plan;
+    if (player.IsInCombat() || owner.IsInCombat() || !player.IsStopped() || player.GetMap()->IsDungeon())
+        CollectHazards(player, plan);
+
+    struct Strategy
+    {
+        uint32 Map;
+        void (*Plan)(Player&, Player&, BotTalentBuild const&, EncounterPlan&);
+    };
+    static constexpr Strategy strategies[] = { { TrialOfTheCrusader, PlanNorthrendBeasts } };
+    for (Strategy const& strategy : strategies)
+        if (player.GetMapId() == strategy.Map)
+        {
+            strategy.Plan(player, owner, build, plan);
+            break;
+        }
+
+    if (!plan.Target && !plan.Hold && build.Role == BotRole::Tank && player.GetMap()->IsDungeon())
+    {
+        plan.Target = FindTankTarget(player, owner, true);
+        plan.Taunt = plan.Target != nullptr;
+    }
+
+    state.Encounter.Target = plan.Target ? plan.Target->GetGUID() : ObjectGuid::Empty;
+    state.Encounter.Pause = MoveForEncounter(player, state, plan) || plan.Hold;
+    if (!state.Encounter.Pause && plan.Target)
+        state.Encounter.Pause = (plan.Taunt && TauntAssignedTarget(player, *plan.Target)) ||
+            (plan.PrioritySpell && !player.IsNonMeleeSpellCast(false, false, true) &&
+             TryCombatSpell(player, *plan.Target, plan.PrioritySpell));
+
+    return state.Encounter;
 }
 
 void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, ObjectGuid targetGuid,

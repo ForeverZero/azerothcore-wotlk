@@ -1131,7 +1131,28 @@ void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now
 
     ObjectGuid target;
     if (player.IsInMap(owner) && player.InSamePhase(owner) && !player.IsMounted() && !player.GetVehicle())
-        target = PlayerBots::SelectCombatTarget(player, *owner, *bot.Build);
+    {
+        PlayerBots::BotEncounterDecision const encounter =
+            PlayerBots::UpdateEncounter(player, *owner, *bot.Build, bot.CombatState, now);
+        if (encounter.Pause)
+        {
+            StopBotRest(bot, player);
+            if (!encounter.Target)
+            {
+                MotionMaster* motion = player.GetMotionMaster();
+                MovementGeneratorType const active = motion->GetMotionSlotType(MOTION_SLOT_ACTIVE);
+                if (active == CHASE_MOTION_TYPE || active == FOLLOW_MOTION_TYPE)
+                    StopBotMovement(player);
+
+                player.InterruptNonMeleeSpells(false);
+                PlayerBots::StopCombatPet(player);
+                player.AttackStop();
+            }
+            return;
+        }
+
+        target = encounter.Target ? encounter.Target : PlayerBots::SelectCombatTarget(player, *owner, *bot.Build);
+    }
 
     if (!target)
     {
