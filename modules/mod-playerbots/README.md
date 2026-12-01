@@ -59,9 +59,12 @@ Bots enter Combat state when they find an eligible opponent already fighting the
 The combat engine selects behavior by class, role, and specialization. The default behavior prioritizes the bot's
 own opponents, assists the summoner and then other nearby teammates, and chases into melee range to auto-attack.
 
-Registered bots and their pets receive a damage bonus against PvE creatures. The default damage factor decreases
-linearly from 3.0 at level 1 to 1.5 at level 80. Tune PlayerBots.DamageMultiplier.Level1 and
-PlayerBots.DamageMultiplier.Level80 in mod_playerbots.conf. Set both to 1.0 to disable the bonus.
+Registered bots and their pets use the bot's level to look up a damage multiplier against PvE creatures.
+Set `PlayerBots.DamageMultiplier.Level.<level>` in `mod_playerbots.conf` for each level you want to override.
+The defaults are 1.0 at levels 1–79 and 1.5 at level 80 and above. For example,
+`PlayerBots.DamageMultiplier.Level.40 = 1.2` changes level 40 alone. Reload the configuration to apply edits.
+The previous endpoint keys `PlayerBots.DamageMultiplier.Level1` and `PlayerBots.DamageMultiplier.Level80` have been
+replaced by `PlayerBots.DamageMultiplier.Level.1` and `PlayerBots.DamageMultiplier.Level.80`.
 
 Protection paladins prioritize enemies attacking nearby healers or low-health allies. They use single-target or
 group taunts to recover enemies, and reposition held targets away from the summoner when there is room. They

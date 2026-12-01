@@ -48,6 +48,7 @@
 #include "Spell.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
+#include "StringConvert.h"
 #include "TC9Sidecar.h"
 #include "Trainer.h"
 #include "UnitScript.h"
@@ -1564,19 +1565,37 @@ public:
     }
 };
 
+constexpr uint32 MaxBotDamageLevel = 80;
+
+constexpr float DefaultBotDamageMultiplier(uint32 level)
+{
+    return level == MaxBotDamageLevel ? 1.5f : 1.0f;
+}
+
 struct BotDamageSettings
 {
-    float Level1 = 3.0f;
-    float Level80 = 1.5f;
+    BotDamageSettings()
+    {
+        for (uint32 level = 1; level <= MaxBotDamageLevel; ++level)
+            Multipliers[level - 1].store(DefaultBotDamageMultiplier(level), std::memory_order_relaxed);
+    }
+
+    std::array<std::atomic<float>, MaxBotDamageLevel> Multipliers{};
 };
 
-std::atomic<BotDamageSettings> BotDamageScale{ BotDamageSettings{} };
+BotDamageSettings BotDamageScale;
 
-float ReadBotDamageMultiplier(char const* key, float fallback)
+float ReadBotDamageMultiplier(uint32 level)
 {
-    float const value = sConfigMgr->GetOption<float>(key, fallback);
-    if (std::isfinite(value) && value >= 1.0f && value <= 10.0f)
-        return value;
+    std::string const key = "PlayerBots.DamageMultiplier.Level." + std::to_string(level);
+    float const fallback = DefaultBotDamageMultiplier(level);
+    std::string const raw = sConfigMgr->GetOption<std::string>(key, {}, false);
+    if (raw.empty())
+        return fallback;
+
+    auto const value = Acore::StringTo<float>(raw);
+    if (value && std::isfinite(*value) && *value >= 1.0f && *value <= 10.0f)
+        return *value;
 
     LOG_ERROR("module.playerbots", "{} must be between 1 and 10. Using {}.", key, fallback);
     return fallback;
@@ -1623,9 +1642,11 @@ private:
             target->GetAffectingPlayer() || !attacker->IsValidAttackTarget(target))
             return;
 
-        BotDamageSettings const scale = BotDamageScale.load(std::memory_order_relaxed);
-        float const level = std::clamp(float(bot->GetLevel()), 1.0f, 80.0f);
-        float const multiplier = std::lerp(scale.Level1, scale.Level80, (level - 1.0f) / 79.0f);
+        uint32 const level = std::clamp<uint32>(bot->GetLevel(), 1, MaxBotDamageLevel);
+        float const multiplier = BotDamageScale.Multipliers[level - 1].load(std::memory_order_relaxed);
+        if (multiplier == 1.0f)
+            return;
+
         double const scaled = std::round(damage * double(multiplier));
         // Leave room for later critical-hit and damage calculations in the core.
         if (scaled <= std::numeric_limits<Damage>::max() / 4)
@@ -1641,10 +1662,8 @@ public:
 
     void OnAfterConfigLoad(bool) override
     {
-        BotDamageSettings const defaults;
-        BotDamageScale.store({ ReadBotDamageMultiplier("PlayerBots.DamageMultiplier.Level1", defaults.Level1),
-                               ReadBotDamageMultiplier("PlayerBots.DamageMultiplier.Level80", defaults.Level80) },
-                             std::memory_order_relaxed);
+        for (uint32 level = 1; level <= MaxBotDamageLevel; ++level)
+            BotDamageScale.Multipliers[level - 1].store(ReadBotDamageMultiplier(level), std::memory_order_relaxed);
     }
 
     // Group hooks can run while the group is unlinking members or being deleted.

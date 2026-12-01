@@ -1,12 +1,90 @@
 [worldserver]
 
-# PlayerBots.DamageMultiplier.Level1
-# PlayerBots.DamageMultiplier.Level80
-#     Damage factors for registered bots and their pets attacking PvE creatures.
-#     The factor is interpolated between levels 1 and 80. The level-80 factor
-#     applies above 80.
-#     The factors apply before the core resolves mitigation and combat logging.
-#     Set both factors to 1 to disable the bonus.
-#     Range: 1.0 to 10.0. Invalid values fall back to the defaults below.
-PlayerBots.DamageMultiplier.Level1 = 3.0
-PlayerBots.DamageMultiplier.Level80 = 1.5
+# PlayerBots.DamageMultiplier.Level.<level>
+#     Damage factors for registered bots and their pets attacking PvE creatures outside battlegrounds and arenas.
+#     A pet uses its bot owner's level. Each level has its own value, and levels above 80 use the level-80 setting.
+#     A missing or invalid value uses the default for that level. Changes take effect on config reload.
+#     Old endpoint keys Level1 and Level80 have been replaced by Level.1 and Level.80.
+#     Range: 1.0 to 10.0
+#     Default: 1.0 at levels 1-79, 1.5 at level 80.
+
+PlayerBots.DamageMultiplier.Level.1 = 1.0
+PlayerBots.DamageMultiplier.Level.2 = 1.0
+PlayerBots.DamageMultiplier.Level.3 = 1.0
+PlayerBots.DamageMultiplier.Level.4 = 1.0
+PlayerBots.DamageMultiplier.Level.5 = 1.0
+PlayerBots.DamageMultiplier.Level.6 = 1.0
+PlayerBots.DamageMultiplier.Level.7 = 1.0
+PlayerBots.DamageMultiplier.Level.8 = 1.0
+PlayerBots.DamageMultiplier.Level.9 = 1.0
+PlayerBots.DamageMultiplier.Level.10 = 1.0
+PlayerBots.DamageMultiplier.Level.11 = 1.0
+PlayerBots.DamageMultiplier.Level.12 = 1.0
+PlayerBots.DamageMultiplier.Level.13 = 1.0
+PlayerBots.DamageMultiplier.Level.14 = 1.0
+PlayerBots.DamageMultiplier.Level.15 = 1.0
+PlayerBots.DamageMultiplier.Level.16 = 1.0
+PlayerBots.DamageMultiplier.Level.17 = 1.0
+PlayerBots.DamageMultiplier.Level.18 = 1.0
+PlayerBots.DamageMultiplier.Level.19 = 1.0
+PlayerBots.DamageMultiplier.Level.20 = 1.0
+PlayerBots.DamageMultiplier.Level.21 = 1.0
+PlayerBots.DamageMultiplier.Level.22 = 1.0
+PlayerBots.DamageMultiplier.Level.23 = 1.0
+PlayerBots.DamageMultiplier.Level.24 = 1.0
+PlayerBots.DamageMultiplier.Level.25 = 1.0
+PlayerBots.DamageMultiplier.Level.26 = 1.0
+PlayerBots.DamageMultiplier.Level.27 = 1.0
+PlayerBots.DamageMultiplier.Level.28 = 1.0
+PlayerBots.DamageMultiplier.Level.29 = 1.0
+PlayerBots.DamageMultiplier.Level.30 = 1.0
+PlayerBots.DamageMultiplier.Level.31 = 1.0
+PlayerBots.DamageMultiplier.Level.32 = 1.0
+PlayerBots.DamageMultiplier.Level.33 = 1.0
+PlayerBots.DamageMultiplier.Level.34 = 1.0
+PlayerBots.DamageMultiplier.Level.35 = 1.0
+PlayerBots.DamageMultiplier.Level.36 = 1.0
+PlayerBots.DamageMultiplier.Level.37 = 1.0
+PlayerBots.DamageMultiplier.Level.38 = 1.0
+PlayerBots.DamageMultiplier.Level.39 = 1.0
+PlayerBots.DamageMultiplier.Level.40 = 1.0
+PlayerBots.DamageMultiplier.Level.41 = 1.0
+PlayerBots.DamageMultiplier.Level.42 = 1.0
+PlayerBots.DamageMultiplier.Level.43 = 1.0
+PlayerBots.DamageMultiplier.Level.44 = 1.0
+PlayerBots.DamageMultiplier.Level.45 = 1.0
+PlayerBots.DamageMultiplier.Level.46 = 1.0
+PlayerBots.DamageMultiplier.Level.47 = 1.0
+PlayerBots.DamageMultiplier.Level.48 = 1.0
+PlayerBots.DamageMultiplier.Level.49 = 1.0
+PlayerBots.DamageMultiplier.Level.50 = 1.0
+PlayerBots.DamageMultiplier.Level.51 = 1.0
+PlayerBots.DamageMultiplier.Level.52 = 1.0
+PlayerBots.DamageMultiplier.Level.53 = 1.0
+PlayerBots.DamageMultiplier.Level.54 = 1.0
+PlayerBots.DamageMultiplier.Level.55 = 1.0
+PlayerBots.DamageMultiplier.Level.56 = 1.0
+PlayerBots.DamageMultiplier.Level.57 = 1.0
+PlayerBots.DamageMultiplier.Level.58 = 1.0
+PlayerBots.DamageMultiplier.Level.59 = 1.0
+PlayerBots.DamageMultiplier.Level.60 = 1.0
+PlayerBots.DamageMultiplier.Level.61 = 1.0
+PlayerBots.DamageMultiplier.Level.62 = 1.0
+PlayerBots.DamageMultiplier.Level.63 = 1.0
+PlayerBots.DamageMultiplier.Level.64 = 1.0
+PlayerBots.DamageMultiplier.Level.65 = 1.0
+PlayerBots.DamageMultiplier.Level.66 = 1.0
+PlayerBots.DamageMultiplier.Level.67 = 1.0
+PlayerBots.DamageMultiplier.Level.68 = 1.0
+PlayerBots.DamageMultiplier.Level.69 = 1.0
+PlayerBots.DamageMultiplier.Level.70 = 1.0
+PlayerBots.DamageMultiplier.Level.71 = 1.0
+PlayerBots.DamageMultiplier.Level.72 = 1.0
+PlayerBots.DamageMultiplier.Level.73 = 1.0
+PlayerBots.DamageMultiplier.Level.74 = 1.0
+PlayerBots.DamageMultiplier.Level.75 = 1.0
+PlayerBots.DamageMultiplier.Level.76 = 1.0
+PlayerBots.DamageMultiplier.Level.77 = 1.0
+PlayerBots.DamageMultiplier.Level.78 = 1.0
+PlayerBots.DamageMultiplier.Level.79 = 1.0
+PlayerBots.DamageMultiplier.Level.80 = 1.5
