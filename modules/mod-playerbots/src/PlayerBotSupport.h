@@ -58,6 +58,8 @@ struct BotCombatState
     BotUlduarVehicleState UlduarVehicle;
     std::optional<Position> UlduarVezaxCrash;
     TimePoint UlduarVezaxCrashUntil{};
+    TimePoint UlduarYoggPortalReady{};
+    bool UlduarYoggRecovering = false;
 };
 
 bool BuffNearbyParty(Player& caster);

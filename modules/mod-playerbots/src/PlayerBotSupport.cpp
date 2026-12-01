@@ -3464,6 +3464,7 @@ struct EncounterPlan
     Unit* Target = nullptr;
     Unit* ActionTarget = nullptr;
     Unit* ExtraTaunt = nullptr;
+    Unit* HoldTaunt = nullptr;
     std::vector<Unit*> InterruptTargets;
     bool Taunt = false;
     bool Hold = false;
@@ -3480,6 +3481,7 @@ struct EncounterPlan
     uint8 LootSlot = 0;
     std::optional<Position> MoveTo;
     std::optional<Position> JumpTo;
+    std::optional<float> FaceDirection;
 };
 
 void AddCircle(std::vector<GroundHazard>& hazards, Position const& position, float radius, ObjectGuid source = {})
@@ -8424,9 +8426,744 @@ void PlanFreyaElder(Player& player, BotTalentBuild const& build, InstanceScript&
     }
 }
 
+namespace Yogg
+{
+constexpr uint32 Encounter = 12, SaraData = 760, BrainData = 761;
+constexpr uint32 SaraSecondPhase = 3, BrainIllusion = 2, KeeperMask = 0;
+constexpr uint32 Freya = 1u << 0, Hodir = 1u << 1, Mimiron = 1u << 2, Thorim = 1u << 3;
+constexpr uint32 AllKeepers = Freya | Hodir | Mimiron | Thorim;
+constexpr uint32 Sanity = 63050, Insane = 63120, ProtectiveFreeze = 64175, SanityWell = 33991;
+constexpr uint32 ShadowBarrier = 63894, InduceMadness = 64059, IllusionAura = 63988;
+constexpr uint32 DescendPortal = 34072, FleePortal = 194625, FirstIllusionDoor = 194635;
+constexpr uint32 Cloud = 33292, Guardian = 33136, DarkVolley = 63038;
+constexpr uint32 Crusher = 33966, Constrictor = 33983, Corruptor = 33985;
+constexpr uint32 DeathRay = 33881;
+constexpr uint32 Malady = 63830, BrainLink = 63802, DiminishPower = 64145, Matrix = 65210;
+constexpr uint32 LaughingSkull = 33990, Influence = 33943, GrimReprisal = 63305;
+constexpr uint32 Gaze = 64163, SkullGaze = 64167, DeafeningRoar = 64189;
+constexpr uint32 ImmortalGuardian = 33988, MarkedGuardian = 36064, ShadowBeacon = 64465;
+constexpr uint32 Weakened = 64162, DrainLife = 64159;
+constexpr float SurfaceHeight = 300.0f;
+Position const ArenaCenter(1980.28f, -25.5868f, 325.0f);
+
+bool UpdateConstricted(Player& player)
+{
+    Unit const* mount = player.GetVehicleBase();
+    if (!mount || mount->GetEntry() != Constrictor)
+        return false;
+
+    if (player.GetHealthPct() < 65.0f)
+    {
+        if (player.getClass() == CLASS_PALADIN)
+            TryCombatSpell(player, player, 642); // Divine Shield
+        else if (player.getClass() == CLASS_MAGE)
+            TryCombatSpell(player, player, 45438); // Ice Block
+    }
+
+    return true;
+}
+
+bool InIllusion(Player const& player)
+{
+    if (player.GetMapId() != MAP_ULDUAR || player.GetPositionZ() >= SurfaceHeight)
+        return false;
+
+    InstanceScript const* instance = player.GetInstanceScript();
+    return player.HasAura(IllusionAura) || (instance && instance->GetBossState(Encounter) == IN_PROGRESS &&
+        player.GetExactDist2d(ArenaCenter) < 195.0f && player.GetPositionZ() > 210.0f);
+}
+
+bool SafeGroundNear(Player& player, Position const& center, float radius, EncounterPlan& plan)
+{
+    float best = player.GetExactDistSq(center) + radius * radius * 2.0f;
+    for (uint8 slot = 0; slot < 12; ++slot)
+    {
+        float const angle = float(slot) * float(M_PI) / 6.0f;
+        float const x = center.GetPositionX() + radius * std::cos(angle);
+        float const y = center.GetPositionY() + radius * std::sin(angle);
+        float const z = player.GetMapHeight(x, y, center.GetPositionZ() + 3.0f);
+        Position const point(x, y, z);
+        float const distance = player.GetExactDistSq(point);
+        Position const midpoint((player.GetPositionX() + x) * 0.5f, (player.GetPositionY() + y) * 0.5f,
+            (player.GetPositionZ() + z) * 0.5f);
+        if (z <= INVALID_HEIGHT || distance >= best || HazardClearance(point, plan.Hazards) < 0.0f ||
+            HazardClearance(midpoint, plan.Hazards) < 0.0f || !player.IsWithinLOS(x, y, z))
+            continue;
+
+        best = distance;
+        plan.MoveTo = point;
+    }
+
+    return plan.MoveTo.has_value();
+}
+
+void PlanSara(Player& player, Player& owner, BotTalentBuild const& build, Creature& sara, EncounterPlan& plan)
+{
+    for (Creature* cloud : RaidCreatures(player, { Cloud }))
+        if (cloud->HasAura(63084))
+            AddCircle(plan.Hazards, *cloud, 7.0f, cloud->GetGUID());
+
+    auto guardians = RaidAttackableAdds(player, { Guardian });
+    std::erase_if(guardians, [](Unit const* guardian) { return guardian->GetPositionZ() < SurfaceHeight; });
+    for (Unit* guardian : guardians)
+        if (IsCastingEncounterSpell(*guardian, DarkVolley))
+            plan.InterruptTargets.push_back(guardian);
+
+    plan.PrioritizeInterrupts = true;
+    auto const atSara = [&](Unit const* guardian)
+    {
+        return guardian->GetExactDist2d(sara) < 12.5f &&
+            std::abs(guardian->GetPositionZ() - sara.GetPositionZ()) < 8.0f;
+    };
+
+    if (build.Role == BotRole::Tank && !guardians.empty())
+    {
+        PlanRaidTanks(player, owner, plan, nullptr, guardians);
+        if (plan.Target && !atSara(plan.Target))
+        {
+            plan.HoldTaunt = plan.Target;
+            if (player.GetExactDist2d(sara) > 8.0f)
+                SafeGroundNear(player, sara, 6.0f, plan);
+
+            WaitForMechanic(plan);
+        }
+
+        return;
+    }
+
+    if (build.Role == BotRole::Healer)
+        return;
+
+    auto const ready = std::ranges::find_if(guardians, atSara);
+    if (ready != guardians.end())
+    {
+        plan.Target = *ready;
+        return;
+    }
+
+    if (player.GetExactDist2d(sara) > 27.0f)
+        SafeGroundNear(player, sara, 20.0f, plan);
+
+    WaitForMechanic(plan);
+}
+
+bool RecoverSanity(Player& player, BotTalentBuild const& build, uint32 keepers, BotCombatState& state,
+    EncounterPlan& plan)
+{
+    uint8 const sanity = EncounterStacks(player, Sanity);
+    if (!(keepers & Freya) || !sanity || sanity >= 80)
+    {
+        state.UlduarYoggRecovering = false;
+        return false;
+    }
+
+    if (sanity > 40 && !state.UlduarYoggRecovering)
+        return false;
+
+    if (build.Role == BotRole::Tank && !player.getAttackers().empty() && sanity > 22)
+        return false;
+
+    Creature* well = nullptr;
+    float nearest = CombatAssistRange;
+    for (Creature* candidate : RaidCreatures(player, { SanityWell }))
+    {
+        float const distance = player.GetExactDist(*candidate);
+        if (distance < nearest && HazardClearance(*candidate, plan.Hazards) >= 0.0f)
+        {
+            nearest = distance;
+            well = candidate;
+        }
+    }
+
+    if (!well)
+        return false;
+
+    state.UlduarYoggRecovering = true;
+    ApproachPoint(player, *well, plan, 4.0f);
+    if (build.Role == BotRole::Healer)
+        plan.ControlsPosition = true;
+    else
+        WaitForMechanic(plan);
+
+    return true;
+}
+
+void PlanSpreadMalady(Player& player, Player& owner, EncounterPlan& plan)
+{
+    VisitHealingParty(player, owner, [&](Player const& ally)
+    {
+        if (&ally != &player && HasEncounterAura(ally, Malady))
+            AddCircle(plan.Hazards, ally, 10.0f);
+    });
+}
+
+void PlanBrainLink(Player& player, Player& owner, EncounterPlan& plan)
+{
+    if (!HasEncounterAura(player, BrainLink))
+        return;
+
+    std::vector<Player const*> allies;
+    VisitHealingParty(player, owner, [&](Player const& ally)
+    {
+        if (&ally != &player && ally.GetPositionZ() > SurfaceHeight && !HasEncounterAura(ally, Malady) &&
+            !HasEncounterAura(ally, Insane))
+            allies.push_back(&ally);
+    });
+
+    auto countNearby = [&](Position const& position)
+    {
+        return std::ranges::count_if(allies,
+            [&](Player const* ally) { return position.GetExactDist2d(*ally) < 16.0f; });
+    };
+
+    auto best = countNearby(player);
+    Player const* group = nullptr;
+    for (Player const* ally : allies)
+    {
+        auto const nearby = countNearby(*ally);
+        if (nearby > best && HazardClearance(*ally, plan.Hazards) >= 0.0f)
+        {
+            best = nearby;
+            group = ally;
+        }
+    }
+
+    if (group)
+        ApproachPoint(player, *group, plan, 2.0f);
+
+    plan.ControlsPosition = true;
+}
+
+void PlanDispels(Player& player, Player& owner, EncounterPlan& plan)
+{
+    constexpr uint32 BlackPlague = 64153, DrainingPoison = 64152, CurseOfDoom = 64157, Apathy = 64156;
+    uint32 toxin = 0;
+    switch (player.getClass())
+    {
+        case CLASS_PALADIN: toxin = player.HasSpell(Cleanse) ? Cleanse : Purify; break;
+        case CLASS_PRIEST: toxin = player.HasSpell(AbolishDisease) ? AbolishDisease : CureDisease; break;
+        case CLASS_SHAMAN: toxin = player.HasSpell(CleanseSpirit) ? CleanseSpirit : CureToxins; break;
+        case CLASS_DRUID: toxin = player.HasSpell(AbolishPoison) ? AbolishPoison : CurePoison; break;
+        default: break;
+    }
+
+    if (toxin && ReadySpell(player, toxin))
+        for (uint32 aura : { BlackPlague, DrainingPoison })
+        {
+            if ((aura == BlackPlague && player.getClass() == CLASS_DRUID) ||
+                (aura == DrainingPoison && player.getClass() == CLASS_PRIEST))
+                continue;
+
+            VisitHealingParty(player, owner, [&](Player& ally)
+            {
+                if (!plan.ActionTarget && HasEncounterAura(ally, aura) && player.IsWithinDistInMap(&ally, 30.0f) &&
+                    player.IsWithinLOSInMap(&ally))
+                {
+                    plan.PrioritySpell = toxin;
+                    plan.ActionTarget = &ally;
+                }
+            });
+        }
+
+    if (!plan.ActionTarget)
+        PlanNaxxDecurse(player, owner, CurseOfDoom, plan);
+
+    if (!plan.ActionTarget)
+        PlanMagicCleanse(player, owner, plan, Apathy);
+}
+
+bool PortalMelee(Player const& player)
+{
+    switch (player.getClass())
+    {
+        case CLASS_WARRIOR:
+        case CLASS_PALADIN:
+        case CLASS_ROGUE:
+        case CLASS_DEATH_KNIGHT:
+        case CLASS_DRUID:
+        case CLASS_SHAMAN:
+            return true;
+        default:
+            return false;
+    }
+}
+
+Creature* AssignPortal(Player& player, Player& owner, uint32 keepers, EncounterPlan const& plan)
+{
+    auto portals = RaidCreatures(player, { DescendPortal });
+    portals.remove_if([&](Creature const* portal)
+    {
+        return !portal->HasNpcFlag(UNIT_NPC_FLAG_SPELLCLICK) || HazardClearance(*portal, plan.Hazards) < 0.0f;
+    });
+    if (portals.empty())
+        return nullptr;
+
+    std::vector<Player*> damage;
+    std::vector<Player*> healers;
+    uint32 surfaceHealers = 0;
+    bool healerInside = false;
+    uint8 const entrySanity = (keepers & Freya) ? 42 : 52;
+    auto const consider = [&](Player& ally)
+    {
+        if (!ally.IsAlive() || !ally.IsInMap(&player) || ally.GetExactDist2d(ArenaCenter) > 195.0f)
+            return;
+
+        bool const healer = PartyRole(ally) & lfg::PLAYER_ROLE_HEALER;
+        if (ally.GetPositionZ() < SurfaceHeight)
+        {
+            healerInside |= healer && InIllusion(ally);
+            return;
+        }
+
+        if (ally.GetExactDist2d(ArenaCenter) > 67.0f || HasEncounterAura(ally, Insane))
+            return;
+
+        surfaceHealers += healer ? 1u : 0u;
+        if (!IsManagedBot(ally))
+        {
+            portals.remove_if([&](Creature const* portal) { return ally.GetTarget() == portal->GetGUID(); });
+            return;
+        }
+
+        if (ally.GetVehicle() || ally.IsMounted() || ally.IsImmobilizedState() ||
+            EncounterStacks(ally, Sanity) < entrySanity)
+            return;
+
+        if (healer)
+            healers.push_back(&ally);
+        else if (PartyRole(ally) & lfg::PLAYER_ROLE_DAMAGE)
+            damage.push_back(&ally);
+    };
+    consider(player);
+    if (&owner != &player)
+        consider(owner);
+
+    if (Group const* group = player.GetGroup())
+        for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+            if (Player* member = ref->GetSource(); member && member != &owner && member != &player)
+                consider(*member);
+
+    auto const order = [](Player const* rider)
+    {
+        return std::tuple(!PortalMelee(*rider), rider->GetGUID().GetRawValue());
+    };
+    std::ranges::sort(damage, {}, order);
+    std::ranges::sort(healers, {}, order);
+    if (!healerInside && surfaceHealers > 1 && !healers.empty() && damage.size() >= 2 && portals.size() >= 3)
+        damage.insert(damage.begin(), healers.front());
+
+    for (Player const* rider : damage)
+    {
+        auto best = portals.end();
+        float nearest = 55.0f;
+        for (auto it = portals.begin(); it != portals.end(); ++it)
+        {
+            Creature const& portal = **it;
+            float const distance = rider->GetExactDist(portal);
+            if (distance < nearest && rider->IsWithinLOSInMap(&portal))
+            {
+                nearest = distance;
+                best = it;
+            }
+        }
+
+        if (rider == &player)
+            return best == portals.end() ? nullptr : *best;
+
+        if (best != portals.end())
+            portals.erase(best);
+    }
+
+    return nullptr;
+}
+
+void PlanSurface(Player& player, Player& owner, BotTalentBuild const& build, uint32 keepers,
+    EncounterPlan& plan, BotCombatState& state, TimePoint now)
+{
+    AddHazards(player, plan, { DeathRay }, 5.0f);
+
+    PlanSpreadMalady(player, owner, plan);
+    if (RecoverSanity(player, build, keepers, state, plan))
+        return;
+
+    auto const rescue = RaidAttackableAdds(player, { Constrictor });
+    // Rescue a grabbed party member even when a portal is available.
+    if (rescue.empty() && now >= state.UlduarYoggPortalReady && player.HasAura(Sanity))
+        if (Creature* portal = AssignPortal(player, owner, keepers, plan))
+        {
+            if (player.GetExactDist(*portal) <= 4.5f)
+                plan.SpellClickTarget = portal;
+            else if (ApproachPoint(player, *portal, plan, 2.0f))
+                WaitForMechanic(plan);
+
+            if (plan.MoveTo || plan.SpellClickTarget)
+                return;
+        }
+
+    PlanBrainLink(player, owner, plan);
+    auto const adds = RaidAttackableAdds(player, { Crusher, Corruptor, Guardian });
+    for (Unit* add : adds)
+        if (IsCastingEncounterSpell(*add, DarkVolley) || IsCastingEncounterSpell(*add, DiminishPower) ||
+            IsCastingEncounterSpell(*add, 64152) || IsCastingEncounterSpell(*add, 64153) ||
+            IsCastingEncounterSpell(*add, 64156) || IsCastingEncounterSpell(*add, 64157))
+            plan.InterruptTargets.push_back(add);
+
+    plan.PrioritizeInterrupts = true;
+    PlanDispels(player, owner, plan);
+    if (build.Role == BotRole::Healer)
+        return;
+
+    if (!rescue.empty())
+    {
+        PlanEnemy(player, build, *rescue.front(), plan);
+        return;
+    }
+
+    Unit* focus = nullptr;
+    for (Unit* add : adds)
+    {
+        if (add->GetEntry() == Crusher && IsMelee(build) && build.Role != BotRole::Tank &&
+            !HasEncounterAura(*add, 64173) && !((keepers & Mimiron) && HasEncounterAura(*add, Matrix)) &&
+            (EncounterStacks(*add, 57688) >= 10 || add->GetVictim() == &player))
+        {
+            if (player.IsWithinMeleeRange(add))
+                AddCircle(plan.Hazards, *add, 8.0f, add->GetGUID());
+
+            continue;
+        }
+
+        if (!focus || (add->GetEntry() == Crusher &&
+            ((keepers & Mimiron) && HasEncounterAura(*add, Matrix))) ||
+            (IsMelee(build) && build.Role != BotRole::Tank && focus->GetEntry() == Crusher &&
+             add->GetEntry() == Corruptor && !HasEncounterAura(*focus, Matrix)))
+            focus = add;
+    }
+
+    if (focus)
+        PlanEnemy(player, build, *focus, plan);
+    else
+        WaitForMechanic(plan);
+}
+
+bool LeaveIllusion(Player& player, GameObject* door, EncounterPlan& plan)
+{
+    auto* portal = player.FindNearestGameObject(FleePortal, 110.0f, true);
+    if (portal && portal->IsAtInteractDistance(&player) && player.IsWithinLOSInMap(portal))
+    {
+        plan.UseObject = portal;
+        WaitForMechanic(plan);
+        return true;
+    }
+
+    if (door && door->GetGoState() == GO_STATE_READY)
+        return false;
+
+    if (portal && (player.IsWithinLOSInMap(portal) || !door || player.GetExactDist2d(*door) <= 6.0f) &&
+        ApproachPoint(player, *portal, plan, 2.0f))
+    {
+        WaitForMechanic(plan);
+        return true;
+    }
+
+    if (door && ApproachPoint(player, *door, plan, 2.0f))
+    {
+        WaitForMechanic(plan);
+        return true;
+    }
+
+    return false;
+}
+
+unsigned SkullExposure(Position const& position, float facing, std::list<Creature*> const& skulls)
+{
+    unsigned count = 0;
+    for (Creature const* skull : skulls)
+        if (position.GetExactDist2d(*skull) < 31.0f &&
+            std::abs(position.GetPositionZ() - skull->GetPositionZ()) < 9.0f &&
+            std::cos(facing - position.GetAbsoluteAngle(skull)) > 0.0f)
+            ++count;
+
+    return count;
+}
+
+void PlanSkullPosition(Player& player, Unit& target, bool melee, EncounterPlan& plan)
+{
+    auto skulls = RaidCreatures(player, { LaughingSkull });
+    skulls.remove_if([&](Creature const* skull)
+    {
+        return !skull->HasAura(SkullGaze) || !player.IsWithinLOSInMap(skull);
+    });
+    unsigned exposure = SkullExposure(player, player.GetAbsoluteAngle(&target), skulls);
+    if (!exposure)
+        return;
+
+    float best = 38.0f * 38.0f;
+    float const radius = melee ? std::max(1.5f, player.GetMeleeRange(&target) - 2.5f) : 12.0f;
+    for (uint8 index = 0; index < 12; ++index)
+    {
+        float const angle = float(index) * float(M_PI) / 6.0f;
+        float const x = target.GetPositionX() + radius * std::cos(angle);
+        float const y = target.GetPositionY() + radius * std::sin(angle);
+        float const z = player.GetMapHeight(x, y, target.GetPositionZ() + 3.0f);
+        Position const point(x, y, z);
+        if (z <= INVALID_HEIGHT || std::abs(z - target.GetPositionZ()) > 5.0f ||
+            HazardClearance(point, plan.Hazards) < 0.0f || !player.IsWithinLOS(x, y, z))
+            continue;
+
+        unsigned const risk = SkullExposure(point, point.GetAbsoluteAngle(&target), skulls);
+        float const distance = player.GetExactDistSq(point);
+        if ((risk < exposure || (plan.MoveTo && risk == exposure && distance < best)) && distance <= 38.0f * 38.0f)
+        {
+            exposure = risk;
+            best = distance;
+            plan.MoveTo = point;
+            plan.ControlsPosition = true;
+        }
+    }
+}
+
+void PlanIllusion(Player& player, Player& owner, BotTalentBuild const& build, Creature* brain, bool phaseThree,
+    EncounterPlan& plan, BotCombatState& state, TimePoint now)
+{
+    // The portals last for 25s. An early return must not spend another portal in the same wave.
+    state.UlduarYoggPortalReady = now + Seconds{ 27 };
+    GameObject* door = nullptr;
+    Spell* deadline = nullptr;
+    if (brain && brain->IsAlive() && brain->IsAIEnabled)
+    {
+        uint32 const illusion = brain->AI()->GetData(BrainIllusion);
+        if (illusion >= 1 && illusion <= 3)
+            door = player.FindNearestGameObject(FirstIllusionDoor + illusion - 1, 140.0f, true);
+
+        if (Spell* cast = brain->GetCurrentSpell(CURRENT_GENERIC_SPELL); cast &&
+            cast->GetSpellInfo()->Id == InduceMadness && cast->getState() != SPELL_STATE_FINISHED)
+            deadline = cast;
+    }
+
+    bool const retreat = phaseThree || !deadline || deadline->GetCastTimeRemaining() < 14000 ||
+        EncounterStacks(player, Sanity) <= 20;
+    if (retreat && LeaveIllusion(player, phaseThree ? nullptr : door, plan))
+        return;
+
+    auto disguises = RaidAttackableAdds(player, { Influence, 33716, 33717, 33718, 33719, 33720, 33567, 33433 });
+    std::erase_if(disguises, [](Unit const* enemy) { return enemy->GetPositionZ() >= SurfaceHeight; });
+    if (!phaseThree && build.Role == BotRole::Healer)
+    {
+        if (Unit* ally = SelectHealingTarget(player, owner);
+            ally && ally->IsPlayer() && InIllusion(*ally->ToPlayer()))
+            plan.Target = ally;
+
+        if (!plan.Target)
+        {
+            // Follow the combat team deeper into the vision, without following a summoner who is upstairs.
+            Player* partner = nullptr;
+            float distance = 90.0f;
+            VisitHealingParty(player, owner, [&](Player& ally)
+            {
+                float const range = player.GetExactDist(ally);
+                if (&ally != &player && InIllusion(ally) && range < distance)
+                {
+                    distance = range;
+                    partner = &ally;
+                }
+            });
+            if (partner && distance > 18.0f)
+                ApproachPoint(player, *partner, plan, 15.0f);
+        }
+
+        if (!plan.Target)
+            WaitForMechanic(plan);
+
+        return;
+    }
+
+    if (!phaseThree && !disguises.empty())
+    {
+        auto const nearest = std::ranges::min_element(disguises, {}, [&](Unit const* tentacle)
+        {
+            return std::tuple(!player.IsWithinLOSInMap(tentacle), tentacle->GetHealthPct() > 80.0f,
+                player.GetExactDistSq(*tentacle));
+        });
+        PlanEnemy(player, build, **nearest, plan);
+        plan.Taunt = false;
+        PlanSkullPosition(player, **nearest, IsMelee(build), plan);
+        if (player.GetHealthPct() < 28.0f && HasEncounterAura(**nearest, GrimReprisal))
+            PlanRaidTankDefensive(player, plan);
+
+        return;
+    }
+
+    if (!retreat && brain && door && door->GetGoState() == GO_STATE_ACTIVE && CanAttack(player, *brain))
+    {
+        PlanEnemy(player, build, *brain, plan);
+        plan.Taunt = false;
+        if (!player.IsWithinLOSInMap(brain) && player.GetExactDist(*door) > 5.0f)
+            ApproachPoint(player, *door, plan, 3.0f);
+
+        return;
+    }
+
+    WaitForMechanic(plan);
+}
+
+void PlanFinalPhase(Player& player, Player& owner, BotTalentBuild const& build, Creature& yogg,
+    uint32 keepers, EncounterPlan& plan, BotCombatState& state)
+{
+    PlanSpreadMalady(player, owner, plan);
+    bool const gaze = HasEncounterAura(yogg, Gaze);
+    if (gaze && player.HasInArc(float(M_PI), &yogg))
+        plan.FaceDirection = Position::NormalizeOrientation(player.GetAbsoluteAngle(&yogg) + float(M_PI));
+
+    auto guardians = RaidAttackableAdds(player, { ImmortalGuardian, MarkedGuardian });
+    for (Unit* guardian : guardians)
+        if (IsCastingEncounterSpell(*guardian, DrainLife))
+            plan.InterruptTargets.push_back(guardian);
+
+    plan.PrioritizeInterrupts = true;
+    if (build.Role == BotRole::Tank)
+    {
+        Unit* marked = nullptr;
+        for (Unit* guardian : guardians)
+            if (guardian->GetVictim() == &player && guardian->GetEntry() == MarkedGuardian)
+            {
+                marked = guardian;
+                break;
+            }
+
+        if (marked)
+        {
+            auto separation = plan.Hazards;
+            AddCircle(separation, yogg, 21.0f);
+            for (Unit* guardian : guardians)
+                if (guardian != marked && guardian->GetVictim() != &player)
+                    AddCircle(separation, *guardian, 22.0f);
+
+            if (auto safe = EscapeHazards(player, separation); safe && safe->GetExactDist2d(ArenaCenter) < 63.0f)
+            {
+                plan.MoveTo = safe;
+                WaitForMechanic(plan);
+                return;
+            }
+        }
+    }
+
+    if (RecoverSanity(player, build, keepers, state, plan))
+        return;
+
+    bool const roar = player.GetMap()->Is25ManRaid() && (keepers & AllKeepers) != AllKeepers &&
+        IsCastingEncounterSpell(yogg, DeafeningRoar);
+    if ((roar || player.GetHealthPct() < 36.0f) && build.Role == BotRole::Tank)
+        PlanRaidTankDefensive(player, plan);
+
+    if (gaze)
+    {
+        if (build.Role == BotRole::Healer)
+            plan.ControlsPosition = true;
+        else
+            WaitForMechanic(plan);
+
+        return;
+    }
+
+    bool const canExecute = keepers & Thorim;
+    auto const needsDamage = [&](Unit const* guardian)
+    {
+        return canExecute ? !HasEncounterAura(*guardian, Weakened) && guardian->GetHealthPct() >= 10.0f :
+            guardian->GetHealthPct() > 9.0f;
+    };
+
+    if (build.Role == BotRole::Tank && !guardians.empty())
+    {
+        PlanRaidTanks(player, owner, plan, nullptr, guardians);
+        if (plan.Target && !needsDamage(plan.Target))
+        {
+            plan.HoldTaunt = plan.Target;
+            WaitForMechanic(plan);
+        }
+
+        return;
+    }
+
+    if (build.Role != BotRole::Dps)
+        return;
+
+    // Immortal Guardians survive normal damage. Thorim finishes the weakened ones when present.
+    std::erase_if(guardians, [&](Unit const* guardian)
+    {
+        return !needsDamage(guardian) || guardian->GetEntry() == MarkedGuardian ||
+            HasEncounterAura(*guardian, ShadowBeacon);
+    });
+    if (!guardians.empty() && yogg.GetHealthPct() > 5.0f)
+        plan.Target = guardians.front();
+    else
+        PlanEnemy(player, build, yogg, plan);
+}
+
+void Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceScript& instance,
+    EncounterPlan& plan, BotCombatState& state, TimePoint now)
+{
+    bool const active = instance.GetBossState(Encounter) == IN_PROGRESS;
+    if (InIllusion(player))
+    {
+        Creature* brain = active ? instance.GetCreature(BrainData) : nullptr;
+        Creature* body = active ? instance.GetCreature(Encounter) : nullptr;
+        bool const finished = !active || (body && body->IsVisible() && !body->HasAura(ShadowBarrier));
+        if (player.HasAura(Insane))
+            WaitForMechanic(plan);
+        else
+            PlanIllusion(player, owner, build, brain, finished, plan, state, now);
+
+        return;
+    }
+
+    if (!active || player.GetExactDist2d(ArenaCenter) > 100.0f)
+    {
+        state.UlduarYoggRecovering = false;
+        state.UlduarYoggPortalReady = {};
+        return;
+    }
+
+    if (player.HasAura(Insane))
+    {
+        WaitForMechanic(plan);
+        return;
+    }
+
+    uint32 const keepers = instance.GetPersistentData(KeeperMask);
+    if ((keepers & Hodir) && player.HasAura(ProtectiveFreeze))
+    {
+        WaitForMechanic(plan);
+        return;
+    }
+
+    if (Creature* body = instance.GetCreature(Encounter);
+        body && body->IsAlive() && body->IsVisible() && !body->HasAura(ShadowBarrier))
+    {
+        PlanFinalPhase(player, owner, build, *body, keepers, plan, state);
+        return;
+    }
+
+    if (Creature* sara = instance.GetCreature(SaraData); sara && sara->IsAIEnabled)
+    {
+        if (sara->AI()->GetData(SaraSecondPhase))
+            PlanSurface(player, owner, build, keepers, plan, state, now);
+        else if (sara->IsVisible())
+            PlanSara(player, owner, build, *sara, plan);
+    }
+}
+}
+
 void Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceScript& instance, EncounterPlan& plan,
     BotCombatState& state, TimePoint now)
 {
+    if (instance.GetBossState(Yogg::Encounter) == IN_PROGRESS || Yogg::InIllusion(player))
+    {
+        Yogg::Plan(player, owner, build, instance, plan, state, now);
+        return;
+    }
+
+    state.UlduarYoggRecovering = false;
+    state.UlduarYoggPortalReady = {};
     constexpr uint32 Ignis = 1, Deconstructor = 3, Assembly = 4, Kologarn = 5, Auriaya = 6;
     constexpr uint32 Hodir = 7, Thorim = 8, Freya = 9, Mimiron = 10, Vezax = 11, Algalon = 13;
     struct Strategy
@@ -8486,14 +9223,15 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
 
 bool HasEncounterPhase(Player const& player)
 {
-    return IsInObsidianTwilight(player) || Ulduar::InAlgalonPhase(player);
+    return IsInObsidianTwilight(player) || Ulduar::InAlgalonPhase(player) || Ulduar::Yogg::InIllusion(player);
 }
 
 bool UpdateEncounterVehicle(Player& player, Player& owner, BotTalentBuild const& build, BotCombatState& state,
     TimePoint now)
 {
     if (player.GetMapId() == MAP_ULDUAR)
-        return Ulduar::UpdateVehicle(player, owner, build, state.UlduarVehicle, now);
+        return Ulduar::Yogg::UpdateConstricted(player) ||
+            Ulduar::UpdateVehicle(player, owner, build, state.UlduarVehicle, now);
 
     if (player.GetMapId() != MAP_THE_EYE_OF_ETERNITY)
         return false;
@@ -8616,6 +9354,20 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
     bool const moved = MoveForEncounter(player, state, plan);
     state.Encounter.Pause = moved || plan.Hold;
     state.Encounter.StopCombat = state.Encounter.Pause && !plan.Target && !plan.PreserveChannel;
+    if (!moved && plan.FaceDirection && !player.HasUnitState(UNIT_STATE_CANNOT_TURN))
+    {
+        MotionMaster* motion = player.GetMotionMaster();
+        MovementGeneratorType const active = motion->GetMotionSlotType(MOTION_SLOT_ACTIVE);
+        if (active == CHASE_MOTION_TYPE || active == FOLLOW_MOTION_TYPE)
+            motion->MovementExpiredOnSlot(MOTION_SLOT_ACTIVE);
+
+        player.SetFacingTo(*plan.FaceDirection);
+        player.SetOrientation(*plan.FaceDirection);
+    }
+
+    if (!moved && plan.HoldTaunt)
+        TauntAssignedTarget(player, *plan.HoldTaunt);
+
     if (!moved && plan.UseObject && !player.IsImmobilizedState())
     {
         player.InterruptNonMeleeSpells(false);
