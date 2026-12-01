@@ -56,6 +56,9 @@ namespace
 {
 bool HasEncounterAura(Unit const& unit, uint32 first);
 
+constexpr uint32 ChampionAntiAoe = 68595;
+constexpr uint32 ChampionUnstableAffliction = 65812;
+
 bool HasLichKingPlague(Unit const& unit)
 {
     return unit.GetMapId() == MAP_ICECROWN_CITADEL &&
@@ -499,7 +502,9 @@ bool SafeDamageArea(Player const& player, Player const& owner, Unit const& cente
             !center.IsWithinDistInMap(enemy, radius))
             return false;
 
-        if (!IsFightingParty(player, owner, *enemy) || enemy->HasBreakableByDamageCrowdControlAura())
+        // The champions' area-damage reduction makes these rotations waste their burst and break control.
+        if (!IsFightingParty(player, owner, *enemy) || enemy->HasBreakableByDamageCrowdControlAura() ||
+            (player.GetMapId() == MAP_TRIAL_OF_THE_CRUSADER && enemy->HasAura(ChampionAntiAoe)))
             return true;
 
         ++count;
@@ -756,6 +761,11 @@ bool DispelPartyMember(Player& player, Player& owner, Unit& ally, uint32 ability
         // Removing Mutating Injection immediately detonates it at the target's current position.
         // The encounter planner dispels Necrotic Plague once the carrier has reached a safe target.
         if ((candidate.GetMapId() == MAP_NAXXRAMAS && candidate.HasAura(28169)) || HasLichKingPlague(candidate))
+            return false;
+
+        // Unstable Affliction silences and damages the healer who dispels it.
+        if (candidate.GetMapId() == MAP_TRIAL_OF_THE_CRUSADER && candidate.HasAura(ChampionUnstableAffliction) &&
+            (mask & SpellInfo::GetDispelMask(DISPEL_MAGIC)))
             return false;
 
         if (&candidate != &player &&
@@ -3504,6 +3514,7 @@ struct EncounterPlan
     bool Taunt = false;
     bool Hold = false;
     bool PrioritizeInterrupts = false;
+    bool UrgentAction = false;
     bool ControlsPosition = false;
     bool PreserveChannel = false;
     bool CancelCast = false;
@@ -4171,156 +4182,583 @@ void PlanJaraxxus(Player& player, Player& owner, BotTalentBuild const& build, En
         plan.Target = spawner ? spawner : adds.empty() ? boss : adds.front();
 }
 
-constexpr std::array ChampionHealers{ 34469u, 34465u, 34466u, 34470u, 34459u, 34445u, 34447u, 34444u };
-
 bool IsEncounterCrowdControlled(Unit const& champion)
 {
     return champion.HasBreakableByDamageCrowdControlAura() || champion.HasConfuseAura() ||
            champion.HasFearAura() || champion.HasAura(33786);
 }
 
-bool IsChampionHealing(Unit const& champion)
+namespace Champions
 {
-    if (!CanKick(champion))
-        return false;
+constexpr std::array Healers{ 34469u, 34465u, 34466u, 34470u, 34459u, 34445u, 34447u, 34444u };
+constexpr std::array Melee{ 34461u, 34471u, 34472u, 34463u, 34475u, 34458u, 34456u, 34454u, 34455u, 34453u,
+    35465u, 35610u }; // The felhunter and hunter pet can also chase a focused player.
+constexpr uint32 Bladestorm = 65947, Hellfire = 65816, DivineShield = 66010, IceBlock = 65802;
+constexpr uint32 HandOfProtection = 66009, DispersionAura = 65544, DeterrenceAura = 65871;
+constexpr uint32 Bloodlust = 65980, Heroism = 65983, ChampionShield = 66099, EarthShield = 66063;
 
+bool IsHealer(Unit const& champion)
+{
+    return std::ranges::find(Healers, champion.GetEntry()) != Healers.end();
+}
+
+bool IsMelee(Unit const& champion)
+{
+    return std::ranges::find(Melee, champion.GetEntry()) != Melee.end();
+}
+
+bool IsPet(Unit const& champion)
+{
+    return champion.GetEntry() == 35465 || champion.GetEntry() == 35610;
+}
+
+bool IsDisabled(Unit const& champion)
+{
+    return IsEncounterCrowdControlled(champion) || champion.IsCrowdControlled();
+}
+
+bool CanDamage(Unit const& champion, bool melee)
+{
+    return !IsEncounterCrowdControlled(champion) && !champion.HasAura(DivineShield) && !champion.HasAura(IceBlock) &&
+        !champion.HasAura(DispersionAura) && (!melee || (!champion.HasAura(HandOfProtection) &&
+                                                       !champion.HasAura(DeterrenceAura)));
+}
+
+struct Pressure
+{
+    uint32 Attackers = 0;
+    uint32 Melee = 0;
+};
+
+Pressure GetPressure(Player const& ally, std::vector<Unit*> const& opponents)
+{
+    Pressure pressure;
+    for (Unit const* enemy : opponents)
+    {
+        if (IsDisabled(*enemy))
+            continue;
+
+        bool const melee = IsMelee(*enemy);
+        if (!ally.IsWithinDistInMap(enemy, melee ? 14.0f : 42.0f))
+            continue;
+
+        bool threatens = enemy->GetVictim() == &ally;
+        for (CurrentSpellTypes type : { CURRENT_GENERIC_SPELL, CURRENT_CHANNELED_SPELL })
+            if (Spell const* cast = enemy->GetCurrentSpell(type);
+                cast && cast->getState() != SPELL_STATE_FINISHED && !cast->GetSpellInfo()->IsPositive() &&
+                cast->m_targets.GetUnitTargetGUID() == ally.GetGUID())
+                threatens = true;
+
+        if (threatens)
+        {
+            ++pressure.Attackers;
+            if (melee && !enemy->HasAuraType(SPELL_AURA_MOD_DISARM))
+                ++pressure.Melee;
+        }
+    }
+
+    return pressure;
+}
+
+bool NeedsInterrupt(Unit const& champion)
+{
     for (CurrentSpellTypes type : { CURRENT_GENERIC_SPELL, CURRENT_CHANNELED_SPELL })
-        if (Spell const* cast = champion.GetCurrentSpell(type))
+        if (Spell const* cast = champion.GetCurrentSpell(type); cast && cast->getState() != SPELL_STATE_FINISHED)
         {
             SpellInfo const* spell = cast->GetSpellInfo();
             if (spell->HasEffect(SPELL_EFFECT_HEAL) || spell->HasEffect(SPELL_EFFECT_HEAL_PCT) ||
                 spell->HasAura(SPELL_AURA_PERIODIC_HEAL))
                 return true;
+
+            if (!spell->IsPositive())
+                if (Unit const* target = cast->m_targets.GetUnitTarget(); target && target->IsPlayer() &&
+                    target->GetHealthPct() < 50.0f)
+                    return true;
         }
 
     return false;
 }
 
-void PlanChampionTank(Player& player, Player& owner, std::vector<Unit*> const& champions, EncounterPlan& plan)
+bool SetAction(Player& player, Unit& target, EncounterPlan& plan, std::initializer_list<uint32> abilities,
+    bool urgent = false)
 {
-    std::vector<GroundHazard> fixedHazards;
-    for (GroundHazard const& hazard : plan.Hazards)
-        if (!hazard.MovingSource)
-            fixedHazards.push_back(hazard);
-
-    Unit* held = nullptr;
-    Unit* rescue = nullptr;
-    for (Unit* champion : champions)
+    for (uint32 ability : abilities)
     {
-        if (IsEncounterCrowdControlled(*champion))
+        SpellInfo const* spell = ReadySpell(player, ability);
+        if (!spell || spell->CheckShapeshift(player.GetShapeshiftForm()) != SPELL_CAST_OK ||
+            (spell->PowerType < uint32(MAX_POWERS) && spell->PowerType != POWER_RUNE &&
+             int32(player.GetPower(Powers(spell->PowerType))) <
+                 spell->CalcPowerCost(&player, spell->GetSchoolMask())))
             continue;
 
-        if (champion->GetVictim() == &player)
-        {
-            if (!held)
-                held = champion;
+        bool const friendly = player.IsFriendlyTo(&target);
+        if (friendly && target.GetAuraOfRankedSpell(ability))
+            continue;
 
-            if (HazardClearance(*champion, fixedHazards) < 0.0f)
-            {
-                float const margin = std::max(5.0f, player.GetCombatReach() + champion->GetCombatReach() + 3.0f);
-                if (HazardClearance(player, plan.Hazards) < margin)
-                    plan.MoveTo = EscapeHazards(player, plan.Hazards, margin);
+        if (&target != &player && (!player.IsWithinDistInMap(&target, spell->GetMaxRange(friendly, &player)) ||
+                                   !player.IsWithinLOSInMap(&target)))
+            continue;
 
-                plan.Hold = true;
-                return;
-            }
-        }
-        else if (!rescue)
-            if (Player const* victim = AllyUnderAttack(player, owner, *champion);
-                victim && (PartyRole(*victim) & lfg::PLAYER_ROLE_HEALER))
-                rescue = champion;
+        plan.PrioritySpell = ability;
+        plan.ActionTarget = &target;
+        plan.UrgentAction = urgent;
+        return true;
     }
 
-    plan.Target = rescue ? rescue : held ? held : champions.front();
-    plan.Taunt = plan.Target->GetVictim() != &player;
+    return false;
 }
 
-void PlanFactionChampions(Player& player, Player& owner, BotTalentBuild const& build, EncounterPlan& plan)
+bool PlanSelfDefense(Player& player, EncounterPlan& plan, Pressure pressure)
 {
-    std::vector<Unit*> champions;
-    auto visit = [&](Unit& target)
+    if (player.HasFearAura() || player.HasAuraType(SPELL_AURA_MOD_CHARM) || player.HasConfuseAura() ||
+        player.HasAuraType(SPELL_AURA_MOD_STUN))
     {
-        if (target.GetEntry() < 34441 || target.GetEntry() > 34475 ||
-            !player.IsWithinDistInMap(&target, CombatAssistRange) ||
-            std::ranges::find(champions, &target) != champions.end())
+        if (player.HasFearAura() && SetAction(player, player, plan, { 18499, 7744 }, true))
+            return true; // Berserker Rage or Will of the Forsaken.
+
+        if (SetAction(player, player, plan, { 59752 }, true)) // Every Man for Himself.
+            return true;
+
+        if (player.IsCrowdControlled() && player.getClass() != CLASS_PALADIN &&
+            player.getClass() != CLASS_DEATH_KNIGHT && player.getClass() != CLASS_PRIEST &&
+            player.getClass() != CLASS_DRUID)
+            return false;
+    }
+
+    if (pressure.Melee && player.HasRootAura() && player.GetHealthPct() < 80.0f &&
+        (SetAction(player, player, plan, { 20589 }, true) || // Escape Artist.
+         (player.getClass() == CLASS_PALADIN && SetAction(player, player, plan, { 1044 }, true))))
+        return true;
+
+    float const health = player.GetHealthPct();
+    if ((!pressure.Attackers && health >= 25.0f) || health >= (pressure.Attackers >= 2 ? 76.0f : 52.0f))
+        return false;
+
+    constexpr uint32 activeDefenses[]{ ShieldWall, LastStand, 55694, 642, DivineProtection, 19263,
+        Evasion, 31224, Dispersion, PainSuppression, GuardianSpirit, AntiMagicShell, IceboundFortitude,
+        VampiricBlood, 30823, 45438, Barkskin, SurvivalInstincts };
+    if (std::ranges::any_of(activeDefenses, [&](uint32 spell) { return player.HasAura(spell); }))
+        return false;
+
+    switch (player.getClass())
+    {
+        case CLASS_WARRIOR:
+            if (player.GetShield(true) && player.GetShapeshiftForm() == FORM_DEFENSIVESTANCE &&
+                SetAction(player, player, plan, { ShieldWall }, true))
+                return true;
+
+            return SetAction(player, player, plan, { LastStand, 55694 }, true); // Enraged Regeneration.
+        case CLASS_PALADIN:
+            if (player.HasAura(Forbearance))
+                return false;
+
+            return health < 34.0f
+                ? SetAction(player, player, plan, { 642, DivineProtection, LayOnHands }, true)
+                : SetAction(player, player, plan, { DivineProtection }, true);
+        case CLASS_HUNTER:
+            return SetAction(player, player, plan, { 19263 }, true); // Deterrence.
+        case CLASS_ROGUE:
+            if (pressure.Melee && SetAction(player, player, plan, { Evasion }, true))
+                return true;
+
+            return pressure.Attackers > pressure.Melee && SetAction(player, player, plan, { 31224 }, true);
+        case CLASS_PRIEST:
+            if (SetAction(player, player, plan, { Dispersion, PainSuppression, GuardianSpirit }, true))
+                return true;
+
+            return !player.HasAura(WeakenedSoul) && SetAction(player, player, plan, { PowerWordShield }, true);
+        case CLASS_DEATH_KNIGHT:
+            if (pressure.Attackers > pressure.Melee && SetAction(player, player, plan, { AntiMagicShell }, true))
+                return true;
+
+            return SetAction(player, player, plan, { IceboundFortitude, VampiricBlood, RuneTap }, true);
+        case CLASS_SHAMAN:
+            return SetAction(player, player, plan, { 30823 }, true); // Shamanistic Rage.
+        case CLASS_MAGE:
+            if (health < 35.0f && !player.HasAura(41425) && SetAction(player, player, plan, { 45438 }, true))
+                return true; // Ice Block, when Hypothermia has worn off.
+
+            return SetAction(player, player, plan, { 11426, 1463 }, true); // Ice Barrier or Mana Shield.
+        case CLASS_WARLOCK:
+            // Shadow Ward is useful when casters have joined the focus.
+            return pressure.Attackers > pressure.Melee && SetAction(player, player, plan, { 6229 }, true);
+        case CLASS_DRUID:
+            return SetAction(player, player, plan, { Barkskin, SurvivalInstincts }, true);
+        default:
+            return false;
+    }
+}
+
+Player* PlanHealing(Player& player, Player& owner, std::vector<Unit*> const& opponents, EncounterPlan& plan)
+{
+    Player* selected = nullptr;
+    Pressure selectedPressure;
+    float bestScore = 0.0f;
+    VisitHealingParty(player, owner, [&](Player& ally)
+    {
+        Pressure const pressure = GetPressure(ally, opponents);
+        float const health = ally.GetHealthPct();
+        if (health >= 95.0f && pressure.Attackers < 2)
             return;
 
-        if (HasEncounterAura(target, 65947)) // Bladestorm follows the warrior.
-            AddCircle(plan.Hazards, target, 8.0f, target.GetGUID());
+        bool const reachable = player.IsWithinDistInMap(&ally, 38.0f) && player.IsWithinLOSInMap(&ally);
+        float const score = (100.0f - health) + float(pressure.Attackers) * 12.0f + float(pressure.Melee) * 4.0f +
+            (health < 30.0f ? 30.0f : 0.0f) - (reachable ? 0.0f : 55.0f);
+        if (score > bestScore)
+        {
+            selected = &ally;
+            selectedPressure = pressure;
+            bestScore = score;
+        }
+    });
 
-        if (HasEncounterAura(target, 65816)) // Hellfire ticks from the warlock.
-            AddCircle(plan.Hazards, target, 10.0f, target.GetGUID());
+    if (!selected)
+        return nullptr;
 
-        champions.push_back(&target);
+    plan.Target = selected;
+    float const health = selected->GetHealthPct();
+    if (!plan.UrgentAction && selectedPressure.Attackers && health < (selectedPressure.Attackers >= 2 ? 65.0f : 40.0f))
+    {
+        if (player.getClass() == CLASS_PRIEST && !selected->HasAura(PainSuppression) &&
+            !selected->HasAura(GuardianSpirit))
+            SetAction(player, *selected, plan, { PainSuppression, GuardianSpirit }, true);
+        else if (player.getClass() == CLASS_PALADIN)
+        {
+            if ((health < 23.0f && SetAction(player, *selected, plan, { LayOnHands }, true)) ||
+                (selected != &player && selectedPressure.Melee >= 2 && health < 39.0f &&
+                 !(PartyRole(*selected) & lfg::PLAYER_ROLE_TANK) && !selected->HasAura(Forbearance) &&
+                 SetAction(player, *selected, plan, { 1022 }, true))) // Hand of Protection.
+                return selected;
+
+            if (selected != &player && health >= 25.0f && player.GetHealthPct() > 70.0f &&
+                !selected->HasAura(6940))
+                SetAction(player, *selected, plan, { 6940 }, true); // Hand of Sacrifice.
+        }
+    }
+
+    return selected;
+}
+
+void PlanKite(Player& player, Player& owner, BotTalentBuild const& build, EncounterPlan& plan,
+    std::vector<Unit*> const& opponents, Pressure pressure)
+{
+    if (player.IsImmobilizedState() || !pressure.Melee || build.Role == BotRole::Tank)
+        return;
+
+    bool const ranged = GetCombatBehavior(build).Style != CombatStyle::Melee;
+    float const threshold = ranged ? (pressure.Melee > 1 ? 78.0f : 53.0f) : 40.0f;
+    if (player.GetHealthPct() >= threshold)
+        return;
+
+    // Keep casting when there is merely a pursuer at range; kite only to gain distance from contact.
+    std::vector<GroundHazard> escape = plan.Hazards;
+    for (Unit* enemy : opponents)
+        if (IsMelee(*enemy) && enemy->GetVictim() == &player && !IsDisabled(*enemy) &&
+            player.IsWithinDistInMap(enemy, 14.0f))
+            AddCircle(escape, *enemy, 9.0f, enemy->GetGUID());
+
+    float const current = HazardClearance(player, escape);
+    if (current >= 0.0f)
+        return;
+
+    Player const* anchor = nullptr;
+    VisitHealingParty(player, owner, [&](Player& ally)
+    {
+        if (&ally != &player && !ally.IsCrowdControlled() &&
+            ((PartyRole(ally) & lfg::PLAYER_ROLE_HEALER) || (&ally == &owner && ally.HasHealSpec())) &&
+            (!anchor || player.GetExactDistSq(ally) < player.GetExactDistSq(*anchor)))
+            anchor = &ally;
+    });
+
+    float bestScore = current;
+    for (uint8 direction = 0; direction < 16; ++direction)
+    {
+        Position point = player.GetPosition();
+        player.MovePositionToFirstCollision(point, 12.0f, float(direction) * float(M_PI) / 8.0f);
+        if (player.GetExactDist2d(point) < 5.0f ||
+            std::abs(point.GetPositionZ() - player.GetPositionZ()) > 2.5f ||
+            HazardClearance(point, plan.Hazards) < 0.0f)
+            continue;
+
+        if (anchor && (point.GetExactDist2d(*anchor) > std::max(34.0f, player.GetExactDist2d(*anchor)) ||
+                       !anchor->IsWithinLOS(point.GetPositionX(), point.GetPositionY(), point.GetPositionZ())))
+            continue;
+
+        float const score = HazardClearance(point, escape);
+        if (score > bestScore + 0.5f)
+        {
+            bestScore = score;
+            plan.MoveTo = point;
+        }
+    }
+}
+
+bool CanControl(Player& player, Player& owner, Unit& enemy, uint32 ability, bool breakable)
+{
+    if (IsDisabled(enemy) || enemy.HasAura(Bladestorm) || !CanDamage(enemy, false) ||
+        (breakable && (enemy.HasAuraType(SPELL_AURA_PERIODIC_DAMAGE) ||
+                       enemy.HasAuraType(SPELL_AURA_PERIODIC_DAMAGE_PERCENT))))
+        return false;
+
+    SpellInfo const* spell = ReadySpell(player, ability);
+    if (!spell)
+        return false;
+
+    DiminishingGroup const group = GetDiminishingReturnsGroupForSpell(spell, false);
+    if (group != DIMINISHING_NONE && enemy.GetDiminishing(group) >= GetDiminishingReturnsMaxLevel(group))
+        return false;
+
+    bool assigned = false;
+    VisitHealingParty(player, owner, [&](Player const& ally)
+    {
+        if (&ally == &player)
+            return;
+
+        if (Spell const* cast = ally.GetCurrentSpell(CURRENT_GENERIC_SPELL);
+            cast && cast->getState() != SPELL_STATE_FINISHED &&
+            cast->m_targets.GetUnitTargetGUID() == enemy.GetGUID() &&
+            GetDiminishingReturnsGroupForSpell(cast->GetSpellInfo(), false) != DIMINISHING_NONE)
+            assigned = true;
+    });
+    return !assigned;
+}
+
+bool PlanPeel(Player& player, Player& owner, Unit& enemy, EncounterPlan& plan, bool longControl)
+{
+    uint32 control = 0;
+    if (longControl)
+    {
+        switch (player.getClass())
+        {
+            case CLASS_MAGE: control = 118; break; // Polymorph.
+            case CLASS_WARLOCK: control = 5782; break; // Fear.
+            case CLASS_SHAMAN: control = 51514; break; // Hex.
+            case CLASS_DRUID:
+                if (!player.GetShapeshiftForm() || player.GetShapeshiftForm() == FORM_MOONKIN ||
+                    player.GetShapeshiftForm() == FORM_TREE)
+                    control = 33786; // Cyclone.
+                break;
+            case CLASS_ROGUE: control = 2094; break; // Blind.
+            default: break;
+        }
+        if (control && CanControl(player, owner, enemy, control, control != 33786) &&
+            SetAction(player, enemy, plan, { control }))
+            return true;
+    }
+
+    control = 0;
+    switch (player.getClass())
+    {
+        case CLASS_WARRIOR:
+            if (IsMelee(enemy) && !IsPet(enemy) && !enemy.HasAuraType(SPELL_AURA_MOD_DISARM) &&
+                ReadySpell(player, 676))
+                control = 676; // Disarm.
+            else
+                control = ConcussionBlow;
+            break;
+        case CLASS_ROGUE:
+            if (IsMelee(enemy) && !IsPet(enemy) && !enemy.HasAuraType(SPELL_AURA_MOD_DISARM))
+                control = 51722; // Dismantle.
+            break;
+        case CLASS_PALADIN: control = HammerOfJustice; break;
+        case CLASS_PRIEST: control = 64044; break; // Psychic Horror.
+        case CLASS_WARLOCK: control = 6789; break; // Death Coil.
+        case CLASS_DEATH_KNIGHT:
+            if (IsMelee(enemy) && !enemy.HasAuraType(SPELL_AURA_MOD_DECREASE_SPEED) &&
+                !enemy.IsImmobilizedState())
+                control = 45524; // Chains of Ice.
+            break;
+        case CLASS_HUNTER:
+        case CLASS_SHAMAN:
+            if (IsMelee(enemy) && !enemy.HasAuraType(SPELL_AURA_MOD_DECREASE_SPEED) &&
+                !enemy.IsImmobilizedState())
+                control = player.getClass() == CLASS_HUNTER ? 5116 : 8056; // Concussive Shot or Frost Shock.
+            break;
+        case CLASS_DRUID:
+            control = player.GetShapeshiftForm() == FORM_DIREBEAR || player.GetShapeshiftForm() == FORM_BEAR
+                ? Bash : 0;
+            break;
+        default: control = 0; break;
+    }
+    return control && CanControl(player, owner, enemy, control, false) && SetAction(player, enemy, plan, { control });
+}
+
+bool PlanOffensiveUtility(Player& player, Unit& focus, EncounterPlan& plan)
+{
+    if (focus.HasAura(ChampionShield) || focus.HasAura(EarthShield) ||
+        focus.HasAura(Bloodlust) || focus.HasAura(Heroism) ||
+        focus.HasAura(HandOfProtection) || focus.HasAura(66065) || focus.HasAura(66093))
+    {
+        switch (player.getClass())
+        {
+            case CLASS_MAGE: return SetAction(player, focus, plan, { 30449 }); // Spellsteal.
+            case CLASS_SHAMAN: return SetAction(player, focus, plan, { 370 }); // Purge.
+            case CLASS_PRIEST: return SetAction(player, focus, plan, { DispelMagic });
+            case CLASS_HUNTER: return SetAction(player, focus, plan, { TranquilizingShot });
+            default: break;
+        }
+    }
+
+    if (focus.GetAuraOfRankedSpell(MortalStrike) || focus.GetAuraOfRankedSpell(19434))
+        return false;
+
+    if (player.getClass() == CLASS_WARRIOR)
+        return SetAction(player, focus, plan, { MortalStrike });
+
+    if (player.getClass() == CLASS_HUNTER)
+        return SetAction(player, focus, plan, { 19434 }); // Aimed Shot.
+
+    return false;
+}
+
+Player* PressuredAlly(Player const& player, Player const& owner, Unit const& enemy)
+{
+    Unit* victim = enemy.GetVictim();
+    Player* ally = victim ? victim->ToPlayer() : nullptr;
+    if (!ally || !ally->IsAlive() || !player.IsWithinDistInMap(ally, 45.0f) ||
+        (ally != &player && ally != &owner && (!player.GetGroup() || player.GetGroup() != ally->GetGroup())))
+        return nullptr;
+
+    return ally;
+}
+
+void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterPlan& plan)
+{
+    std::vector<Unit*> opponents;
+    auto visit = [&](Unit& enemy)
+    {
+        if (((enemy.GetEntry() >= 34441 && enemy.GetEntry() <= 34475) || IsPet(enemy)) &&
+            player.IsWithinDistInMap(&enemy, CombatAssistRange) &&
+            std::ranges::find(opponents, &enemy) == opponents.end())
+            opponents.push_back(&enemy);
     };
     VisitOpponents(player, player, visit, true);
     VisitOpponents(player, owner, visit, true);
-    if (Group const* group = player.GetGroup())
-        for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
-            if (Player const* member = ref->GetSource(); member && member != &player && member != &owner)
-                VisitOpponents(player, *member, visit, true);
-
-    auto score = [](Unit const* champion)
+    VisitHealingParty(player, owner, [&](Player const& ally)
     {
-        bool const healer = std::ranges::find(ChampionHealers, champion->GetEntry()) != ChampionHealers.end();
-        return std::tuple(IsEncounterCrowdControlled(*champion), !healer, champion->GetHealthPct(),
-            champion->GetGUID().GetRawValue());
+        if (&ally != &player && &ally != &owner)
+            VisitOpponents(player, ally, visit, true);
+    });
+
+    if (opponents.empty())
+        return;
+
+    for (Unit* enemy : opponents)
+    {
+        if (enemy->HasAura(Bladestorm))
+            AddCircle(plan.Hazards, *enemy, 8.0f, enemy->GetGUID());
+
+        if (enemy->HasAura(Hellfire))
+            AddCircle(plan.Hazards, *enemy, 10.0f, enemy->GetGUID());
+    }
+
+    bool const melee = GetCombatBehavior(build).Style == CombatStyle::Melee;
+    auto canFocus = [&](Unit const& enemy)
+    {
+        return CanDamage(enemy, melee || build.Class == CLASS_HUNTER) &&
+            (!melee || HazardClearance(enemy, plan.Hazards) >= 0.0f);
     };
-    std::ranges::sort(champions, {}, score);
-    for (Unit* champion : champions)
-        if (IsChampionHealing(*champion))
-            plan.InterruptTargets.push_back(champion);
+    auto focusScore = [&](Unit const* enemy)
+    {
+        uint8 const priority = IsPet(*enemy) ? 3 : enemy->GetHealthPct() < 18.0f ? 0 : IsHealer(*enemy) ? 1 : 2;
+        return std::tuple(!canFocus(*enemy), priority, enemy->GetHealthPct(), enemy->GetGUID().GetRawValue());
+    };
+    std::ranges::sort(opponents, {}, focusScore);
+    Unit* focus = canFocus(*opponents.front()) ? opponents.front() : nullptr;
+    if (Guardian* pet = player.GetGuardianPet(); pet && pet->GetVictim() &&
+        IsEncounterCrowdControlled(*pet->GetVictim()))
+        StopCombatPet(player);
+
+    Pressure const pressure = GetPressure(player, opponents);
+    PlanSelfDefense(player, plan, pressure);
+    PlanKite(player, owner, build, plan, opponents, pressure);
+    Player* patient = nullptr;
+    if (build.Role == BotRole::Healer)
+        patient = PlanHealing(player, owner, opponents, plan);
+    else
+    {
+        plan.Target = focus;
+        plan.Hold = !focus;
+    }
+
+    // Preserve sustained healing while a raid member is being burned down.
+    bool const savingPatient = patient && patient->GetHealthPct() < 55.0f && GetPressure(*patient, opponents).Attackers;
+    if (plan.UrgentAction || savingPatient)
+        return;
+
+    for (Unit* enemy : opponents)
+        if (CanKick(*enemy) && NeedsInterrupt(*enemy))
+            plan.InterruptTargets.push_back(enemy);
 
     plan.PrioritizeInterrupts = true;
+    std::vector<Unit*> peel;
+    for (Unit* enemy : opponents)
+        if (Player* ally = PressuredAlly(player, owner, *enemy); ally && !IsDisabled(*enemy) &&
+            (!IsHealer(*enemy) || enemy != focus) &&
+            (ally->GetHealthPct() < 72.0f || (PartyRole(*ally) & lfg::PLAYER_ROLE_HEALER)) &&
+            (IsMelee(*enemy) || enemy->IsNonMeleeSpellCast(false)))
+            peel.push_back(enemy);
 
-    if (build.Role == BotRole::Healer || champions.empty())
-        return;
-
-    if (IsEncounterCrowdControlled(*champions.front()))
+    std::ranges::sort(peel, [&](Unit const* lhs, Unit const* rhs)
     {
-        plan.Hold = true;
-        return;
-    }
+        auto const score = [&](Unit const* enemy)
+        {
+            Player const* ally = enemy->GetVictim()->ToPlayer();
+            return std::tuple(ally->GetHealthPct(), !(PartyRole(*ally) & lfg::PLAYER_ROLE_HEALER),
+                enemy->GetExactDist2d(*ally), enemy->GetGUID().GetRawValue());
+        };
+        return score(lhs) < score(rhs);
+    });
 
     if (build.Role == BotRole::Tank)
     {
-        PlanChampionTank(player, owner, champions, plan);
-        return;
-    }
+        std::vector<GroundHazard> fixedHazards;
+        for (GroundHazard const& hazard : plan.Hazards)
+            if (!hazard.MovingSource)
+                fixedHazards.push_back(hazard);
 
-    plan.Target = champions.front();
-    if (std::ranges::any_of(champions, [](Unit const* champion) { return IsEncounterCrowdControlled(*champion); }))
-        return;
+        for (Unit const* enemy : opponents)
+            if (IsMelee(*enemy) && enemy->GetVictim() == &player && HazardClearance(*enemy, fixedHazards) < 0.0f &&
+                HazardClearance(player, plan.Hazards) < 7.0f)
+            {
+                plan.MoveTo = EscapeHazards(player, plan.Hazards, 7.0f);
+                if (plan.MoveTo)
+                    return;
+            }
 
-    uint32 control = 0;
-    switch (player.getClass())
-    {
-        case CLASS_MAGE: control = 118; break; // Polymorph
-        case CLASS_WARLOCK: control = 5782; break; // Fear
-        case CLASS_SHAMAN: control = 51514; break; // Hex
-        case CLASS_DRUID:
-            if (GetCombatBehavior(build).Style == CombatStyle::Ranged)
-                control = 33786; // Cyclone
-            break;
-        default: break;
-    }
-    if (!control || !ReadySpell(player, control))
-        return;
-
-    for (std::size_t i = 1; i < champions.size(); ++i)
-    {
-        Unit* champion = champions[i];
-        Unit* victim = champion->GetVictim();
-        Player* ally = victim ? victim->ToPlayer() : nullptr;
-        if (!IsEncounterCrowdControlled(*champion) && !champion->HasAuraType(SPELL_AURA_PERIODIC_DAMAGE) &&
-            (std::ranges::find(ChampionHealers, champion->GetEntry()) != ChampionHealers.end() ||
-             (ally && (PartyRole(*ally) & lfg::PLAYER_ROLE_HEALER))))
+        auto const tanks = EncounterTanks(player, owner);
+        if (Unit* threat = AssignTankTarget(player, tanks, peel, std::min<std::size_t>(peel.size(), 1)))
         {
-            plan.PrioritySpell = control;
-            plan.ActionTarget = champion;
-            break;
+            plan.Target = threat;
+            plan.Taunt = threat->GetVictim() != &player && CanDamage(*threat, true);
+            if (HazardClearance(*threat, plan.Hazards) < 0.0f && !player.IsWithinMeleeRange(threat))
+            {
+                plan.HoldTaunt = plan.Taunt ? threat : nullptr;
+                plan.Target = focus != threat ? focus : nullptr;
+                plan.Hold = !plan.Target;
+                plan.Taunt = false;
+            }
+
+            if (PlanPeel(player, owner, *threat, plan, false))
+                return;
         }
     }
+
+    if (plan.Hold)
+        return;
+
+    for (Unit* threat : peel)
+        if (PlanPeel(player, owner, *threat, plan, threat != focus))
+            return;
+
+    if (focus && build.Role != BotRole::Healer && PlanOffensiveUtility(player, *focus, plan))
+        return;
+
+    // Take spare healers out of the fight independently of the current peel target.
+    for (Unit* enemy : opponents)
+        if (enemy != focus && IsHealer(*enemy) && PlanPeel(player, owner, *enemy, plan, true))
+            return;
+}
 }
 
 void PlanTwinValkyr(Player& player, Player& owner, BotTalentBuild const& build, EncounterPlan& plan)
@@ -11563,7 +12001,7 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
     {
         { NorthrendBeasts, PlanNorthrendBeasts },
         { Jaraxxus, PlanJaraxxus },
-        { FactionChampions, PlanFactionChampions },
+        { FactionChampions, Champions::Plan },
         { TwinValkyr, PlanTwinValkyr },
         { Anubarak, PlanAnubarak },
     };
@@ -11612,8 +12050,31 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
     if (plan.CancelCast)
         player.InterruptNonMeleeSpells(false);
 
+    auto castPriority = [&]()
+    {
+        Unit* target = plan.ActionTarget ? plan.ActionTarget : plan.Target;
+        if (!plan.PrioritySpell || !target)
+            return false;
+
+        if (player.IsNonMeleeSpellCast(false, false, true))
+        {
+            if (!plan.UrgentAction || !ReadySpell(player, plan.PrioritySpell))
+                return false;
+
+            player.InterruptNonMeleeSpells(false);
+        }
+
+        if (plan.PrioritySpell == OnyxiaTremorTotem)
+            return CastShamanTotem(player, SUMMON_SLOT_TOTEM_EARTH, OnyxiaTremorTotem);
+
+        if (plan.EncounterGrantedSpell)
+            return player.CastSpell(target, plan.PrioritySpell, false) == SPELL_CAST_OK;
+
+        return TryCombatSpell(player, *target, plan.PrioritySpell);
+    };
+    bool const acted = plan.UrgentAction && castPriority();
     bool const moved = MoveForEncounter(player, state, plan);
-    state.Encounter.Pause = moved || plan.Hold;
+    state.Encounter.Pause = acted || moved || plan.Hold;
     state.Encounter.StopCombat = state.Encounter.Pause && !plan.Target && !plan.PreserveChannel;
     if (!moved && plan.FaceDirection && !player.HasUnitState(UNIT_STATE_CANNOT_TURN))
     {
@@ -11672,7 +12133,6 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
 
     if (!state.Encounter.Pause)
     {
-        Unit* actionTarget = plan.ActionTarget ? plan.ActionTarget : plan.Target;
         state.Encounter.Pause =
             (plan.SpellClickTarget && plan.SpellClickTarget->HandleSpellClick(&player, plan.SpellClickSeat)) ||
             std::ranges::any_of(plan.InterruptTargets, [&](Unit* target)
@@ -11681,12 +12141,7 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
             }) ||
             (plan.Taunt && plan.Target && TauntAssignedTarget(player, *plan.Target)) ||
             (plan.ExtraTaunt && TauntAssignedTarget(player, *plan.ExtraTaunt)) ||
-            (plan.PrioritySpell && actionTarget && !player.IsNonMeleeSpellCast(false, false, true) &&
-             (plan.PrioritySpell == OnyxiaTremorTotem
-                ? CastShamanTotem(player, SUMMON_SLOT_TOTEM_EARTH, OnyxiaTremorTotem)
-                : plan.EncounterGrantedSpell
-                    ? player.CastSpell(actionTarget, plan.PrioritySpell, false) == SPELL_CAST_OK
-                    : TryCombatSpell(player, *actionTarget, plan.PrioritySpell)));
+            (!plan.UrgentAction && castPriority());
     }
 
     return state.Encounter;
