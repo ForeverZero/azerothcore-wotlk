@@ -3822,20 +3822,108 @@ uint8 ImpaleStacks(Player const& tank)
     return aura ? aura->GetStackAmount() : 0;
 }
 
-Player const* GormokTank(Player const& player, Player const& owner, Unit const& gormok)
+bool HasReadyGormokTaunt(Player const& tank)
 {
-    auto const tanks = EncounterTanks(player, owner);
-    Unit const* victim = gormok.GetVictim();
-    Player const* current = victim ? victim->ToPlayer() : nullptr;
-    auto const holding = std::ranges::find(tanks, current);
-    if (holding != tanks.end() && ImpaleStacks(**holding) < 2)
-        return *holding;
+    auto ready = [&](uint32 spell) { return tank.HasSpell(spell) && !tank.HasSpellCooldown(spell); };
+    switch (tank.getClass())
+    {
+        case CLASS_WARRIOR: return ready(Taunt);
+        case CLASS_DRUID: return ready(Growl);
+        case CLASS_DEATH_KNIGHT: return ready(DarkCommand);
+        case CLASS_PALADIN: return ready(HandOfReckoning) || ready(RighteousDefense);
+        default: return false;
+    }
+}
 
-    auto const best = std::ranges::min_element(tanks, {}, [](Player const* tank) { return ImpaleStacks(*tank); });
-    if (best == tanks.end())
-        return &player;
+Player const* GormokTank(Player const& player, Player& owner, Creature const& gormok)
+{
+    Player const* current = gormok.GetVictim() ? gormok.GetVictim()->ToPlayer() : nullptr;
+    auto const tanks = EncounterTanks(player, player);
+    bool const holding = current &&
+        (std::ranges::find(tanks, current) != tanks.end() || (current == &owner && owner.HasTankSpec()));
+    uint8 const stacks = holding ? ImpaleStacks(*current) : 0;
+    if (holding && stacks < 2 && current->GetHealthPct() >= 40.0f)
+        return current;
 
-    return holding != tanks.end() && ImpaleStacks(**holding) <= ImpaleStacks(**best) ? *holding : *best;
+    Player const* best = nullptr;
+    auto score = [&](Player const& tank)
+    {
+        bool const inTauntRange = tank.IsWithinDistInMap(&gormok, 30.0f) && tank.IsWithinLOSInMap(&gormok);
+        return std::tuple(!inTauntRange || !HasReadyGormokTaunt(tank), ImpaleStacks(tank), -tank.GetHealthPct(),
+            tank.GetExactDistSq(gormok), tank.GetGUID().GetRawValue());
+    };
+    for (Player const* tank : tanks)
+    {
+        if (tank == current || !IsManagedBot(*tank) || tank->IsCrowdControlled() || tank->GetHealthPct() < 40.0f ||
+            (holding && ImpaleStacks(*tank) >= stacks &&
+             (current->GetHealthPct() >= 40.0f || ImpaleStacks(*tank) >= 2)))
+            continue;
+
+        if (!best || score(*tank) < score(*best))
+            best = tank;
+    }
+    return best ? best : holding ? current : tanks.empty() ? &player : tanks.front();
+}
+
+void PlanRaidTankDefensive(Player& player, EncounterPlan& plan);
+
+void PlanImpaleDisarm(Player& player, Creature& gormok, EncounterPlan& plan)
+{
+    Player const* victim = gormok.GetVictim() ? gormok.GetVictim()->ToPlayer() : nullptr;
+    if (!victim || ImpaleStacks(*victim) < 2 || !player.IsWithinMeleeRange(&gormok) ||
+        gormok.HasUnitFlag(UNIT_FLAG_DISARMED))
+        return;
+
+    uint32 disarm = 0;
+    if (player.getClass() == CLASS_WARRIOR)
+        disarm = 676;
+    else if (player.getClass() == CLASS_ROGUE)
+        disarm = 51722;
+
+    if (SpellInfo const* spell = disarm ? ReadySpell(player, disarm) : nullptr;
+        spell && spell->CheckShapeshift(player.GetShapeshiftForm()) == SPELL_CAST_OK &&
+        !static_cast<Unit&>(gormok).IsImmunedToSpell(spell, &player))
+    {
+        plan.PrioritySpell = disarm;
+        plan.ActionTarget = &gormok;
+    }
+}
+
+void PlanImpaleDefensive(Player& player, Creature const* gormok, EncounterPlan& plan)
+{
+    uint8 const stacks = ImpaleStacks(player);
+    float const health = player.GetHealthPct();
+    bool const holding = gormok && gormok->GetVictim() == &player;
+    if (!stacks || !(health < 40.0f || (holding && (stacks >= 3 || (stacks >= 2 && health < 75.0f)))))
+        return;
+
+    PlanRaidTankDefensive(player, plan);
+    if (plan.PrioritySpell && ReadySpell(player, plan.PrioritySpell))
+        plan.UrgentAction = true;
+    else
+        plan.PrioritySpell = 0;
+}
+
+Unit* SelectBeastsHealingTarget(Player& player, Player& owner, Creature const* gormok)
+{
+    Unit* target = SelectHealingTarget(player, owner);
+    float best = target ? 100.0f - target->GetHealthPct() : 0.0f;
+    VisitHealingParty(player, owner, [&](Player& ally)
+    {
+        uint8 const stacks = ImpaleStacks(ally);
+        if (!stacks || ally.GetHealthPct() >= 88.0f || !player.IsWithinDistInMap(&ally, 38.0f) ||
+            !player.IsWithinLOSInMap(&ally))
+            return;
+
+        bool const holding = gormok && gormok->GetVictim() == &ally;
+        float const score = 100.0f - ally.GetHealthPct() + float(stacks) * 6.0f + (holding ? 10.0f : 0.0f);
+        if (score > best)
+        {
+            target = &ally;
+            best = score;
+        }
+    });
+    return target;
 }
 
 bool PlanToxinCleanse(Player& player, Player& owner, EncounterPlan& plan)
@@ -4031,7 +4119,7 @@ void PlanTankPosition(Player& player, Creature& worm, EncounterPlan& plan,
 }
 
 bool Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceScript& instance,
-    Creature* snobold, EncounterPlan& plan)
+    Creature* snobold, Creature* gormok, Player const* gormokTank, EncounterPlan& plan)
 {
     std::vector<Creature*> worms;
     std::vector<Creature*> exposed;
@@ -4084,25 +4172,37 @@ bool Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
     }
 
     Creature* assigned = nullptr;
-    if (tank)
+    if (tank && gormok && (gormokTank == &player || gormok->GetVictim() == &player))
+        assigned = gormok;
+    else if (tank)
     {
         auto tanks = EncounterTanks(player, player);
         if (owner.HasTankSpec() && std::ranges::find(tanks, &owner) == tanks.end() &&
             std::ranges::any_of(worms, [&](Creature const* worm) { return worm->GetVictim() == &owner; }))
             tanks.insert(tanks.begin(), &owner);
 
-        std::vector<Unit*> targets(worms.begin(), worms.end());
-        for (uint32 data : { GormokData, IcehowlData })
-            if (Creature* other = instance.GetCreature(data); other && other->IsInCombat() && CanAttack(player, *other))
-                targets.push_back(other);
-
-        if (tanks.size() > 1)
+        if (gormok)
         {
-            if (Unit* target = AssignTankTarget(player, tanks, targets))
-                assigned = target->ToCreature();
+            std::erase(tanks, gormokTank);
+            if (Unit const* current = gormok->GetVictim())
+                std::erase(tanks, current->ToPlayer());
         }
-        else if (!exposed.empty())
-            assigned = exposed.front();
+
+        std::vector<Unit*> targets(worms.begin(), worms.end());
+        if (Creature* other = instance.GetCreature(IcehowlData);
+            other && other->IsInCombat() && CanAttack(player, *other))
+            targets.push_back(other);
+
+        if (tanks.size() == 1 && tanks.front() == &player && !exposed.empty())
+        {
+            auto const held = std::ranges::find_if(exposed, [&](Creature const* worm)
+            {
+                return worm->GetVictim() == &player;
+            });
+            assigned = held != exposed.end() ? *held : exposed.front();
+        }
+        else if (Unit* target = AssignTankTarget(player, tanks, targets))
+            assigned = target->ToCreature();
 
         if (assigned && !CanAttack(player, *assigned))
             assigned = nullptr;
@@ -4117,7 +4217,7 @@ bool Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
         }
         if (healer && !plan.MoveTo)
         {
-            plan.Target = SelectHealingTarget(player, owner);
+            plan.Target = SelectBeastsHealingTarget(player, owner, gormok);
             plan.Hold = !plan.Target;
         }
         return true;
@@ -4144,7 +4244,7 @@ bool Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
         }
         else
         {
-            plan.Target = healer ? SelectHealingTarget(player, owner) : focus;
+            plan.Target = healer ? SelectBeastsHealingTarget(player, owner, gormok) : focus;
             plan.Hold = !plan.Target;
         }
         return true;
@@ -4169,7 +4269,7 @@ bool Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
     }
 
     if (healer)
-        plan.Target = SelectHealingTarget(player, owner);
+        plan.Target = SelectBeastsHealingTarget(player, owner, gormok);
     else
         plan.Target = focus;
 
@@ -4230,6 +4330,22 @@ void PlanNorthrendBeasts(Player& player, Player& owner, BotTalentBuild const& bu
     InstanceScript* instance = player.GetInstanceScript();
     if (!instance || instance->GetBossState(NorthrendBeasts) != IN_PROGRESS)
         return;
+
+    Creature* gormok = instance->GetCreature(GormokData);
+    if (gormok && (!gormok->IsInCombat() || !CanAttack(player, *gormok)))
+        gormok = nullptr;
+
+    Player const* gormokTank = nullptr;
+    if (build.Role == BotRole::Tank)
+    {
+        if (gormok)
+            gormokTank = GormokTank(player, owner, *gormok);
+
+        PlanImpaleDefensive(player, gormok, plan);
+    }
+
+    if (gormok && !plan.PrioritySpell && build.Role != BotRole::Healer)
+        PlanImpaleDisarm(player, *gormok, plan);
 
     Creature* icehowl = instance->GetCreature(IcehowlData);
     Creature* snobold = nullptr;
@@ -4298,11 +4414,26 @@ void PlanNorthrendBeasts(Player& player, Player& owner, BotTalentBuild const& bu
             plan.Hazards.push_back({ start, end, 13.0f });
         }
         PlanToxinCleanse(player, owner, plan);
+        if (gormokTank == &player)
+        {
+            plan.HoldTaunt = gormok;
+            plan.TauntWhileMoving = true;
+        }
         return;
     }
 
-    if (Worms::Plan(player, owner, build, *instance, snobold, plan) || PlanToxinCleanse(player, owner, plan))
+    if (Worms::Plan(player, owner, build, *instance, snobold, gormok, gormokTank, plan))
         return;
+
+    if (PlanToxinCleanse(player, owner, plan))
+    {
+        if (gormokTank == &player)
+        {
+            plan.HoldTaunt = gormok;
+            plan.TauntWhileMoving = true;
+        }
+        return;
+    }
 
     auto active = [&](uint32 data) -> Unit*
     {
@@ -4311,9 +4442,11 @@ void PlanNorthrendBeasts(Player& player, Player& owner, BotTalentBuild const& bu
     };
 
     if (build.Role == BotRole::Healer)
+    {
+        plan.Target = SelectBeastsHealingTarget(player, owner, gormok);
         return;
+    }
 
-    Unit* gormok = active(GormokData);
     Unit* activeIcehowl = active(IcehowlData);
     if (activeIcehowl && player.getClass() == CLASS_HUNTER && !player.GetMap()->IsHeroic() &&
         HasEncounterAura(*activeIcehowl, FrothingRage) && ReadySpell(player, TranquilizingShot))
@@ -4329,31 +4462,28 @@ void PlanNorthrendBeasts(Player& player, Player& owner, BotTalentBuild const& bu
         return;
     }
 
-    std::vector<Unit*> bosses;
-    for (Unit* boss : { gormok, activeIcehowl })
-        if (boss)
-            bosses.push_back(boss);
-
-    if (bosses.empty())
-        return;
-
-    if (bosses.size() == 1 && bosses.front() == gormok)
+    if (gormok && (gormokTank == &player || gormok->GetVictim() == &player))
     {
-        if (GormokTank(player, owner, *gormok) == &player)
-            plan.Target = gormok;
-        else
-        {
-            plan.Target = snobold;
-            plan.Hold |= !snobold;
-        }
+        plan.Target = gormok;
+        plan.HoldTaunt = gormok;
+        plan.TauntWhileMoving = true;
+    }
+    else if (activeIcehowl)
+    {
+        auto tanks = EncounterTanks(player, owner);
+        std::erase(tanks, gormokTank);
+        if (gormok && gormok->GetVictim())
+            std::erase(tanks, gormok->GetVictim()->ToPlayer());
+
+        std::array targets{activeIcehowl};
+        plan.Target = AssignTankTarget(player, tanks, targets);
+        plan.Taunt = plan.Target != nullptr;
     }
     else
-    {
-        auto const tanks = EncounterTanks(player, owner);
-        plan.Target = tanks.size() <= 1 ? bosses.front() : AssignTankTarget(player, tanks, bosses);
+        plan.Target = snobold;
+
+    if (gormok || activeIcehowl)
         plan.Hold |= !plan.Target;
-    }
-    plan.Taunt = plan.Target && plan.Target != snobold;
 }
 
 std::list<Creature*> RaidCreatures(Player const& player, std::initializer_list<uint32> entries)
