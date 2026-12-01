@@ -195,6 +195,13 @@ Naxxramas has encounter plans for all 15 fights in both raid sizes.
   they spread, move out of Shadow Fissures and Detonate Mana, interrupt Frostbolt, heal Frost Blast
   targets, and assign tanks to Icecrown Guardians.
 
+The Obsidian Sanctum supports solo drakes and Sartharion with any number of drakes alive.
+Bots read Flame Tsunami lanes from the actual wave spawns and move through the gaps, avoid
+Twilight Fissures, and flank dragons. Tanks split Sartharion and the landed drakes, damage dealers
+switch to landed drakes, and hunters can remove Molten Fury from Lava Blazes. When a portal has
+active objectives, assigned damage dealers use it to kill acolytes, disciples, and eggs, then
+use the return portal. A healer can accompany them when another healer can stay outside.
+
 While nearby party members are still fighting, shaman bots can use Reincarnation and druid bots can use
 Rebirth, giving fallen healers and tanks priority. Warlock bots prepare a Soulstone out of combat and bind it
 to an eligible healer or tank. The abilities use their normal spell and item cooldowns.

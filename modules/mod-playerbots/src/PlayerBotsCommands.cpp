@@ -884,7 +884,9 @@ void UpdateFollow(PlayerBot& bot, Player& player, Player& owner, TimePoint now)
     constexpr Seconds teleportDelay{30};
 
     Map& ownerMap = *owner.GetMap();
-    if (player.GetPhaseMask() != owner.GetPhaseMask())
+    if (player.GetPhaseMask() != owner.GetPhaseMask() &&
+        (!player.IsInMap(&owner) ||
+         (!PlayerBots::IsInObsidianTwilight(player) && !PlayerBots::IsInObsidianTwilight(owner))))
         player.SetPhaseMask(owner.GetPhaseMask(), true);
 
     if (player.GetMap() != &ownerMap)
@@ -1141,7 +1143,9 @@ void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now
     }
 
     ObjectGuid target;
-    if (player.IsInMap(owner) && player.InSamePhase(owner) && !player.IsMounted() && !player.GetVehicle())
+    bool const compatiblePhase = player.InSamePhase(owner) || PlayerBots::IsInObsidianTwilight(player) ||
+        PlayerBots::IsInObsidianTwilight(*owner);
+    if (player.IsInMap(owner) && compatiblePhase && !player.IsMounted() && !player.GetVehicle())
     {
         PlayerBots::BotEncounterDecision const encounter =
             PlayerBots::UpdateEncounter(player, *owner, *bot.Build, bot.CombatState, now);
@@ -1919,6 +1923,11 @@ private:
         return false;
     }
 };
+}
+
+bool PlayerBots::IsManagedBot(Player const& player)
+{
+    return IsRegisteredBot(player);
 }
 
 void Addmod_playerbotsScripts()

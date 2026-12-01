@@ -49,6 +49,8 @@ bool ResurrectNearbyParty(Player& player, bool battle = false);
 bool TryBattleSelfResurrection(Player& player);
 void RestockReincarnation(Player& player);
 bool PrepareSoulstone(Player& player);
+bool IsManagedBot(Player const& player);
+bool IsInObsidianTwilight(Player const& player);
 ObjectGuid SelectCombatTarget(Player& player, Player& owner, BotTalentBuild const& build);
 BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBuild const& build,
     BotCombatState& state, TimePoint now);
