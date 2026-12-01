@@ -163,6 +163,19 @@ Fireball splash and Blast Nova. Warriors and rogues can disarm a guard using Ign
 the main tank tries to take Onyxia back, priests can protect the tank with Fear Ward, and shamans and
 warriors can respond with Tremor Totem and Berserker Rage. Bots also move away from lava fissures during Roar.
 
+The Vault of Archavon uses strategies for all four watchers in both raid sizes.
+
+- Archavon. A free tank takes over when the current tank is grabbed. Bots avoid Choking Cloud and
+  move away from party members targeted by Rock Shards. Healers prioritize the grabbed tank.
+- Emalon. The main tank keeps the boss while off-tanks pick up Tempest Minions and pull them away
+  from him. Damage dealers switch to the Overcharged minion. Bots spread for Chain Lightning
+  and move away from Lightning Nova.
+- Koralon. Off-tanks move next to the active tank during Meteor Fists and choose a position clear of
+  Flaming Cinders. The active tank can use a defensive cooldown when solo tanking or low on health.
+- Toravon. Tanks switch at four Frostbite stacks when a replacement with fewer stacks is available.
+  Ranged damage dealers prioritize Frozen Orbs, bots avoid their pulses, and priests and paladins
+  can dispel Freezing Ground.
+
 While nearby party members are still fighting, shaman bots can use Reincarnation and druid bots can use
 Rebirth, giving fallen healers and tanks priority. Warlock bots prepare a Soulstone out of combat and bind it
 to an eligible healer or tank. The abilities use their normal spell and item cooldowns.

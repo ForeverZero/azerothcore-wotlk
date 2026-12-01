@@ -3415,6 +3415,12 @@ constexpr uint32 OnyxiaFireball = 18392;
 constexpr uint32 OnyxiaTremorTotem = 8143;
 constexpr uint32 OnyxiaHeatedGroundFirst = 22191;
 constexpr uint32 OnyxiaHeatedGroundLast = 22202;
+constexpr uint32 ArchavonEntry = 31125;
+constexpr uint32 KoralonEntry = 35013;
+constexpr uint32 ChokingCloud = 58965;
+constexpr uint32 ChokingCloud25 = 61672;
+constexpr uint32 FlamingCinder = 66684;
+constexpr uint32 FlamingCinder25 = 67332;
 
 struct GroundHazard
 {
@@ -3530,7 +3536,14 @@ void CollectHazards(Player& player, EncounterPlan& plan)
 
             bool const heatedGround = caster->GetEntry() == OnyxiaEntry && spell->Id >= OnyxiaHeatedGroundFirst &&
                 spell->Id <= OnyxiaHeatedGroundLast && player.IsValidAttackTarget(caster);
-            if (heatedGround || (!spell->IsPositive() && caster->_IsValidAttackTarget(&player, spell, ground)))
+            bool const chokingCloud = caster->GetEntry() == ArchavonEntry &&
+                (spell->Id == ChokingCloud || spell->Id == ChokingCloud25);
+            bool const flamingCinder = caster->GetEntry() == KoralonEntry &&
+                (spell->Id == FlamingCinder || spell->Id == FlamingCinder25);
+            bool const vaultGround = player.GetMapId() == MAP_VAULT_OF_ARCHAVON &&
+                (chokingCloud || flamingCinder) && player.IsValidAttackTarget(caster);
+            if (heatedGround || vaultGround ||
+                (!spell->IsPositive() && caster->_IsValidAttackTarget(&player, spell, ground)))
                 AddCircle(plan.Hazards, *ground, ground->GetRadius());
         }
     };
@@ -4610,6 +4623,346 @@ void PlanOnyxia(Player& player, Player& owner, BotTalentBuild const& build, Enco
             plan.PrioritySpell = 676; // Disarm
     }
 }
+
+std::vector<Player const*> VaultTanks(Player& player, Player& owner, Creature const& boss)
+{
+    auto tanks = EncounterTanks(player, player);
+    std::erase_if(tanks, [&](Player const* tank)
+    {
+        return !boss.IsWithinDistInMap(tank, CombatAssistRange);
+    });
+
+    // The summoner's group slot can be unassigned even while they tank the boss.
+    if (boss.GetVictim() == &owner && std::ranges::find(tanks, &owner) == tanks.end() &&
+        owner.IsAlive() && !HasActiveDuel(owner) && owner.HasTankSpec())
+        tanks.insert(tanks.begin(), &owner);
+
+    return tanks;
+}
+
+Player const* VaultMainTank(Creature const& boss, std::vector<Player const*> const& tanks)
+{
+    Unit const* victim = boss.GetVictim();
+    if (victim && std::ranges::find(tanks, victim->ToPlayer()) != tanks.end())
+        return victim->ToPlayer();
+
+    return tanks.empty() ? nullptr : tanks.front();
+}
+
+void PlanVaultSpread(Player& player, Player& owner, Creature const& boss, float spacing, bool marked,
+    EncounterPlan& plan)
+{
+    Player const* nearby = nullptr;
+    float nearest = spacing * spacing;
+    VisitHealingParty(player, owner, [&](Player const& ally)
+    {
+        if (&ally == &player || (!marked && ally.GetGUID().GetRawValue() > player.GetGUID().GetRawValue()))
+            return;
+
+        float const distance = player.GetExactDistSq(ally);
+        if (distance < nearest)
+        {
+            nearby = &ally;
+            nearest = distance;
+        }
+    });
+
+    if (nearby)
+    {
+        PlanFlee(player, *nearby, plan);
+        if (plan.MoveTo && boss.GetExactDist(*plan.MoveTo) > 42.0f)
+            plan.MoveTo.reset();
+    }
+}
+
+template <typename Burden>
+void PlanVaultTankSwap(Player& player, Player& owner, Creature& boss, uint8 threshold, Burden burden,
+    EncounterPlan& plan)
+{
+    auto const tanks = VaultTanks(player, owner, boss);
+    Player const* main = VaultMainTank(boss, tanks);
+    Unit const* victim = boss.GetVictim();
+    if (main && (victim != main || burden(*main) >= threshold))
+    {
+        for (Player const* candidate : tanks)
+            if (burden(*candidate) < threshold && !candidate->IsImmobilizedState() &&
+                burden(*candidate) < burden(*main))
+                main = candidate;
+    }
+
+    if (main && main != &player && (victim != main || !(PartyRole(*main) & lfg::PLAYER_ROLE_TANK)))
+    {
+        plan.Target = nullptr;
+        plan.Hold = true;
+        return;
+    }
+
+    plan.Taunt = (!main || main == &player) && victim != &player;
+}
+
+void PlanVaultDefensive(Player& player, EncounterPlan& plan)
+{
+    switch (player.getClass())
+    {
+        case CLASS_WARRIOR: plan.PrioritySpell = ShieldWall; break;
+        case CLASS_PALADIN:
+            if (!player.HasAura(Forbearance))
+                plan.PrioritySpell = DivineProtection;
+            break;
+        case CLASS_DRUID: plan.PrioritySpell = Barkskin; break;
+        case CLASS_DEATH_KNIGHT: plan.PrioritySpell = IceboundFortitude; break;
+        default: break;
+    }
+
+    plan.ActionTarget = &player;
+}
+
+void PlanArchavon(Player& player, Player& owner, BotTalentBuild const& build, Creature& boss, EncounterPlan& plan)
+{
+    constexpr uint32 RockShards = 58678, ImpaleGrab = 58672;
+    auto grabbed = [&](Player const& member)
+    {
+        return member.GetVehicleBase() == &boss || HasEncounterAura(member, ImpaleGrab);
+    };
+    bool const marked = HasEncounterAura(player, RockShards);
+    VisitHealingParty(player, owner, [&](Player& ally)
+    {
+        if (&ally != &player && HasEncounterAura(ally, RockShards))
+            AddCircle(plan.Hazards, ally, 5.0f, ally.GetGUID());
+
+        if (build.Role == BotRole::Healer && grabbed(ally) && ally.GetHealthPct() < 85.0f)
+            plan.Target = &ally;
+    });
+
+    if (build.Role == BotRole::Tank)
+        PlanVaultTankSwap(player, owner, boss, 1, grabbed, plan);
+    else if (marked || GetCombatBehavior(build).Style != CombatStyle::Melee)
+        PlanVaultSpread(player, owner, boss, 6.0f, marked, plan);
+}
+
+void PlanEmalon(Player& player, Player& owner, BotTalentBuild const& build, Creature& boss, EncounterPlan& plan)
+{
+    constexpr uint32 TempestMinion = 33998, Overcharged = 64217, LightningNova = 64216, ChainLightning = 64213;
+    if (IsCastingEncounterSpell(boss, LightningNova))
+        AddCircle(plan.Hazards, boss, 25.0f, boss.GetGUID());
+
+    if (IsCastingEncounterSpell(boss, ChainLightning))
+        plan.InterruptTargets.push_back(&boss);
+
+    Creature* overloaded = nullptr;
+    uint8 stacks = 0;
+    std::vector<Unit*> adds;
+    for (Creature* add : RaidCreatures(player, { TempestMinion }))
+    {
+        if (!add->IsEngaged() || !CanAttack(player, *add))
+            continue;
+
+        adds.push_back(add);
+        if (Aura const* aura = add->GetAura(Overcharged); aura && aura->GetStackAmount() > stacks)
+        {
+            stacks = aura->GetStackAmount();
+            overloaded = add;
+        }
+    }
+
+    if (build.Role == BotRole::Tank)
+    {
+        auto tanks = VaultTanks(player, owner, boss);
+        Player const* main = VaultMainTank(boss, tanks);
+        if (main && main != &player && !adds.empty())
+        {
+            std::erase(tanks, main);
+            std::ranges::sort(adds, {}, [&](Unit const* add)
+            {
+                Unit const* victim = add->GetVictim();
+                bool const held = victim && std::ranges::find(tanks, victim->ToPlayer()) != tanks.end();
+                return std::tuple(held, !AllyUnderAttack(player, owner, *add), add != overloaded,
+                    add->GetGUID().GetRawValue());
+            });
+
+            auto const offTank = std::ranges::find(tanks, &player);
+            auto const slot = std::size_t(offTank - tanks.begin());
+            if (offTank != tanks.end() && slot < adds.size())
+            {
+                Unit* add = adds[slot];
+                Unit const* victim = add->GetVictim();
+                if (!victim || std::ranges::find(tanks, victim->ToPlayer()) == tanks.end())
+                {
+                    plan.Target = add;
+                    plan.Taunt = true;
+                    return;
+                }
+            }
+
+            auto const held = std::ranges::find_if(adds, [&](Unit const* add) { return add->GetVictim() == &player; });
+            plan.Target = held == adds.end() ? nullptr : *held;
+            plan.Hold = !plan.Target;
+            if (plan.Target && boss.GetExactDist2d(player) < 21.0f)
+                PlanFlee(player, boss, plan);
+        }
+        else
+        {
+            plan.Taunt = (!main || main == &player) && boss.GetVictim() != &player;
+            if (main && main != &player && !(PartyRole(*main) & lfg::PLAYER_ROLE_TANK))
+            {
+                plan.Target = nullptr;
+                plan.Hold = true;
+            }
+        }
+    }
+    else
+    {
+        if (overloaded && build.Role != BotRole::Healer)
+            plan.Target = overloaded;
+
+        if (GetCombatBehavior(build).Style != CombatStyle::Melee)
+            PlanVaultSpread(player, owner, boss, 9.0f, false, plan);
+    }
+}
+
+void PlanKoralon(Player& player, Player& owner, BotTalentBuild const& build, Creature& boss, EncounterPlan& plan)
+{
+    constexpr uint32 MeteorFists = 66725;
+    if (build.Role != BotRole::Tank)
+        return;
+
+    auto const tanks = VaultTanks(player, owner, boss);
+    Player const* main = VaultMainTank(boss, tanks);
+    plan.Taunt = (!main || main == &player) && boss.GetVictim() != &player;
+    if (main && main != &player && !(PartyRole(*main) & lfg::PLAYER_ROLE_TANK))
+    {
+        plan.Target = nullptr;
+        plan.Hold = true;
+    }
+
+    plan.ControlsPosition = true;
+    if (!HasEncounterAura(boss, MeteorFists) || !main || boss.GetVictim() != main)
+        return;
+
+    if (main == &player)
+    {
+        if (tanks.size() < 2 || player.GetHealthPct() < 65.0f)
+            PlanVaultDefensive(player, plan);
+
+        return;
+    }
+
+    if (player.GetExactDist2d(*main) <= 6.0f)
+        return;
+
+    // Stay next to the current victim but choose an approach clear of Flaming Cinders.
+    float best = 100.0f;
+    for (float offset : { 0.0f, -1.0f, 1.0f, -2.0f, 2.0f, float(M_PI) })
+    {
+        float const angle = main->GetAbsoluteAngle(&player) + offset;
+        float const x = main->GetPositionX() + 3.0f * std::cos(angle);
+        float const y = main->GetPositionY() + 3.0f * std::sin(angle);
+        float const z = player.GetMapHeight(x, y, main->GetPositionZ() + 3.0f);
+        Position const destination(x, y, z);
+        float const distance = player.GetExactDist(destination);
+        if (z <= INVALID_HEIGHT || distance >= best || HazardClearance(destination, plan.Hazards) < 0.0f ||
+            !player.IsWithinLOS(x, y, z))
+            continue;
+
+        best = distance;
+        plan.MoveTo = destination;
+    }
+}
+
+void PlanToravon(Player& player, Player& owner, BotTalentBuild const& build, Creature& boss, EncounterPlan& plan)
+{
+    constexpr uint32 Frostbite = 72004, Frostbite25 = 72098, FreezingGround = 72090, Whiteout = 72034;
+    constexpr uint32 FrozenOrb = 38456, FrozenOrbStalker = 38461, FrozenOrbDamage = 72082;
+    auto frostbite = [&](Player const& tank) -> uint8
+    {
+        Aura const* aura = tank.GetAura(Frostbite, boss.GetGUID());
+        if (!aura)
+            aura = tank.GetAura(Frostbite25, boss.GetGUID());
+
+        return aura ? aura->GetStackAmount() : 0;
+    };
+
+    Unit const* victim = boss.GetVictim();
+    WorldObject const& anchor = victim ? static_cast<WorldObject const&>(*victim) : boss;
+    auto orbScore = [&](Creature const& orb)
+    {
+        return std::tuple(orb.GetHealthPct(), anchor.GetExactDistSq(orb), orb.GetGUID().GetRawValue());
+    };
+
+    Creature* priorityOrb = nullptr;
+    for (Creature* orb : RaidCreatures(player, { FrozenOrb, FrozenOrbStalker }))
+    {
+        float radius = 8.0f;
+        if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(FrozenOrbDamage))
+            radius = spell->Effects[EFFECT_0].CalcRadius(orb);
+
+        AddCircle(plan.Hazards, *orb, radius, orb->GetGUID());
+        if (orb->GetEntry() == FrozenOrb && CanAttack(player, *orb) &&
+            (!priorityOrb || orbScore(*orb) < orbScore(*priorityOrb)))
+            priorityOrb = orb;
+    }
+
+    if (build.Role == BotRole::Tank)
+    {
+        PlanVaultTankSwap(player, owner, boss, 4, frostbite, plan);
+        if (victim == &player && (frostbite(player) >= 4 ||
+            (IsCastingEncounterSpell(boss, Whiteout) && player.GetHealthPct() < 75.0f)))
+            PlanVaultDefensive(player, plan);
+    }
+    else if (build.Role == BotRole::Dps && GetCombatBehavior(build).Style == CombatStyle::Ranged && priorityOrb)
+        plan.Target = priorityOrb;
+
+    uint32 const dispel = player.getClass() == CLASS_PRIEST ? DispelMagic : player.getClass() == CLASS_PALADIN ?
+        Cleanse : 0;
+    if (!dispel || plan.PrioritySpell)
+        return;
+
+    VisitHealingParty(player, owner, [&](Player& ally)
+    {
+        if (HasEncounterAura(ally, FreezingGround) && player.IsWithinDistInMap(&ally, 30.0f) &&
+            player.IsWithinLOSInMap(&ally) && (!plan.ActionTarget || &ally == victim))
+            plan.ActionTarget = &ally;
+    });
+    if (plan.ActionTarget)
+        plan.PrioritySpell = dispel;
+}
+
+void PlanVaultOfArchavon(Player& player, Player& owner, BotTalentBuild const& build, InstanceScript const& instance,
+    EncounterPlan& plan)
+{
+    // The Vault's legacy instance stores GUIDs, while the creatures expose live engagement.
+    using Planner = void (*)(Player&, Player&, BotTalentBuild const&, Creature&, EncounterPlan&);
+    static constexpr std::array<Planner, 4> strategies{ PlanArchavon, PlanEmalon, PlanKoralon, PlanToravon };
+    Creature* boss = nullptr;
+    Planner strategy = nullptr;
+    auto score = [&](Creature const& candidate)
+    {
+        return std::tuple(candidate.GetVictim() != &player, player.GetExactDistSq(candidate));
+    };
+    for (uint32 id = 0; id < strategies.size(); ++id)
+        if (Creature* candidate = ObjectAccessor::GetCreature(player, instance.GetGuidData(id));
+            candidate && candidate->IsEngaged() && CanAttack(player, *candidate) &&
+            player.IsWithinDistInMap(candidate, CombatAssistRange) && (!boss || score(*candidate) < score(*boss)))
+        {
+            boss = candidate;
+            strategy = strategies[id];
+        }
+
+    if (!boss)
+        return;
+
+    if (build.Role != BotRole::Healer)
+        plan.Target = boss;
+
+    strategy(player, owner, build, *boss, plan);
+    if (plan.Target && GetCombatBehavior(build).Style == CombatStyle::Melee &&
+        !player.IsWithinMeleeRange(plan.Target) && HazardClearance(*plan.Target, plan.Hazards) < 0.0f &&
+        !(plan.Taunt && plan.Target->GetVictim() != &player))
+    {
+        plan.Target = nullptr;
+        plan.Hold = true;
+    }
+}
 }
 
 BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBuild const& build,
@@ -4651,6 +5004,9 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
         PlanOnyxia(player, owner, build, plan, state.Onyxia, now);
     else
         state.Onyxia = {};
+
+    if (instance && player.GetMapId() == MAP_VAULT_OF_ARCHAVON)
+        PlanVaultOfArchavon(player, owner, build, *instance, plan);
 
     if (!plan.Target && !plan.Hold && build.Role == BotRole::Tank && player.GetMap()->IsDungeon())
     {
