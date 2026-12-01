@@ -4839,7 +4839,7 @@ void PlanTwinValkyr(Player& player, Player& owner, BotTalentBuild const& build, 
 namespace AnubarakStrategy
 {
 constexpr uint32 Scarab = 34605, FrostSphere = 34606, Spike = 34660;
-constexpr uint32 Pursued = 67574, FrostModel = 66185, Swarm = 66118;
+constexpr uint32 Pursued = 67574, Submerge = 65981, FrostModel = 66185, Swarm = 66118;
 constexpr uint32 PenetratingCold = 66013, ShadowStrike = 66134;
 
 bool OnPermafrost(Unit const& burrower, std::vector<DynamicObject*> const& ice)
@@ -4977,6 +4977,77 @@ void PlanTanks(Player& player, Player& owner, Creature& boss, bool exposed, Enco
         plan.Hold = true;
 }
 
+void PlanPursuit(Player& player, Creature const& spike, std::vector<DynamicObject*> const& ice, EncounterPlan& plan)
+{
+    plan.Hold = true;
+    auto const cover = std::ranges::find_if(ice, [&](DynamicObject const* patch)
+    {
+        return player.GetExactDist(patch) < patch->GetRadius() - 0.5f;
+    });
+
+    float const spikeDistance = player.GetExactDist2d(spike);
+    float const minimumClearance = std::min(spikeDistance, 7.0f) - 0.5f;
+    float best = CombatAssistRange;
+    for (DynamicObject const* patch : ice)
+    {
+        if (cover != ice.end() && patch != *cover)
+            continue;
+
+        float const bearing = spike.GetAbsoluteAngle(patch);
+        float const radius = patch->GetRadius() * 0.65f;
+        for (float offset : { 0.0f, 0.9f, -0.9f })
+        {
+            float const x = patch->GetPositionX() + radius * std::cos(bearing + offset);
+            float const y = patch->GetPositionY() + radius * std::sin(bearing + offset);
+            float const z = player.GetMapHeight(x, y, patch->GetPositionZ() + 3.0f);
+            Position const point(x, y, z);
+            GroundHazard const path{ player.GetPosition(), point, 0.0f };
+            if (patch->GetExactDist(point) >= patch->GetRadius() - 0.5f ||
+                path.Clearance(spike) < minimumClearance || HazardClearance(point, plan.Hazards) < 0.0f ||
+                !player.IsWithinLOS(x, y, z))
+                continue;
+
+            float const distance = player.GetExactDist(point);
+            if (distance < best)
+            {
+                best = distance;
+                plan.MoveTo = point;
+            }
+        }
+    }
+
+    if (plan.MoveTo && (cover == ice.end() || best > 1.0f))
+        return;
+
+    if (cover != ice.end())
+    {
+        // Stay on the far half of the patch until the spike reaches it and clears the mark.
+        plan.MoveTo.reset();
+        MotionMaster* motion = player.GetMotionMaster();
+        if (motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == POINT_MOTION_TYPE)
+        {
+            motion->MovementExpiredOnSlot(MOTION_SLOT_ACTIVE);
+            player.StopMoving();
+        }
+        return;
+    }
+
+    // Keep running while a sphere is falling, or go around the spike if it blocks the route to ice.
+    float const away = spike.GetAbsoluteAngle(player.GetPosition()) - player.GetOrientation();
+    float clearance = spikeDistance;
+    for (float turn : { 0.0f, 0.6f, -0.6f, 1.2f, -1.2f, 1.6f, -1.6f })
+    {
+        Position point = player.GetPosition();
+        player.MovePositionToFirstCollision(point, 14.0f, away + turn);
+        float const distance = spike.GetExactDist2d(point);
+        if (distance <= clearance || HazardClearance(point, plan.Hazards) < 0.0f)
+            continue;
+
+        clearance = distance;
+        plan.MoveTo = point;
+    }
+}
+
 void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterPlan& plan)
 {
     Creature* boss = player.GetInstanceScript()->GetCreature(AnubarakData);
@@ -4986,8 +5057,9 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
     std::vector<Unit*> burrowers;
     std::vector<Unit*> scarabs;
     std::vector<DynamicObject*> ice;
-    Creature* sphere = nullptr;
+    std::vector<Creature*> spheres;
     Creature* spike = nullptr;
+    bool const pursued = HasEncounterAura(player, Pursued);
     bool sphereFalling = false;
     for (Creature* creature : RaidCreatures(player, { AnubarakBurrower, Scarab, FrostSphere, Spike }))
     {
@@ -4999,17 +5071,14 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
                     creature->GetDynObject(sSpellMgr->GetSpellIdForDifficulty(AnubarakPermafrost, creature)))
                     ice.push_back(patch);
                 else if (CanAttack(player, *creature))
-                {
-                    if (!sphere || std::tuple(boss->GetExactDistSq(*creature), creature->GetGUID()) <
-                                   std::tuple(boss->GetExactDistSq(*sphere), sphere->GetGUID()))
-                        sphere = creature;
-                }
+                    spheres.push_back(creature);
                 else if (creature->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE) && !creature->HasAura(FrostModel))
                     sphereFalling = true;
                 break;
             case Spike:
                 spike = creature;
-                AddCircle(plan.Hazards, creature->GetPosition(), 6.0f);
+                if (!pursued)
+                    AddCircle(plan.Hazards, creature->GetPosition(), 6.0f, creature->GetGUID());
                 break;
             case AnubarakBurrower:
                 if (CanAttack(player, *creature))
@@ -5026,30 +5095,13 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
         }
     }
 
-    if (spike && HasEncounterAura(player, Pursued))
+    if (spike && pursued)
     {
-        plan.Hold = true;
-        float best = 100.0f;
-        for (DynamicObject const* patch : ice)
-        {
-            Position const& center = *patch;
-            float const angle = spike->GetAbsoluteAngle(center);
-            Position destination(center.GetPositionX() + 7.0f * std::cos(angle),
-                center.GetPositionY() + 7.0f * std::sin(angle), center.GetPositionZ());
-            float const distance = player.GetExactDist2d(destination);
-            if (distance < best && player.IsWithinLOSInMap(patch) &&
-                spike->GetExactDist2d(destination) > player.GetExactDist2d(*spike))
-            {
-                best = distance;
-                plan.MoveTo = destination;
-            }
-        }
-        if (!plan.MoveTo)
-            PlanFlee(player, spike->GetPosition(), plan);
-
+        PlanPursuit(player, *spike, ice, plan);
         return;
     }
 
+    bool const underground = spike || HasEncounterAura(*boss, Submerge);
     bool const exposed = CanAttack(player, *boss);
     bool const swarm = HasEncounterAura(*boss, Swarm) || HasEncounterAura(player, Swarm) ||
         (exposed && boss->GetHealthPct() < 30.0f);
@@ -5090,19 +5142,36 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
         return;
     }
 
+    Creature* sphere = nullptr;
+    if (!sphereFalling && !spheres.empty() && GetCombatBehavior(build).Style == CombatStyle::Ranged)
+    {
+        Unit const* runner = underground && spike ? spike->GetVictim() : nullptr;
+        Unit const& anchor = runner ? *runner : *boss;
+        sphere = *std::ranges::min_element(spheres, {}, [&](Creature const* candidate)
+        {
+            return std::tuple(candidate->GetHealthPct() >= 100.0f, anchor.GetExactDist2dSq(candidate),
+                candidate->GetGUID());
+        });
+    }
+
+    if (underground && ice.empty() && sphere)
+    {
+        plan.Target = sphere;
+        return;
+    }
+
     Unit* ready = nullptr;
     for (Unit* add : burrowers)
         if (OnPermafrost(*add, ice) && (!ready || add->GetHealthPct() < ready->GetHealthPct()))
             ready = add;
 
-    bool const ranged = GetCombatBehavior(build).Style == CombatStyle::Ranged;
     if (ready)
         plan.Target = ready;
-    else if (sphere && ranged && !sphereFalling && ice.empty() && !burrowers.empty())
+    else if (!underground && sphere && ice.empty() && !burrowers.empty())
         plan.Target = sphere;
     else if (!scarabs.empty() && (!exposed || !swarm || player.GetMap()->IsHeroic()))
         plan.Target = scarabs.front();
-    else if (sphere && ranged && !sphereFalling && ice.size() < 2 && !swarm)
+    else if (!underground && sphere && ice.size() < 2 && !swarm)
         plan.Target = sphere;
     else if (exposed)
         plan.Target = boss;
