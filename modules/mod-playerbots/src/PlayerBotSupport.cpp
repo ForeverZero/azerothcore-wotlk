@@ -1,4 +1,5 @@
 #include "PlayerBotSupport.h"
+#include "AreaDefines.h"
 #include "CellImpl.h"
 #include "CharmInfo.h"
 #include "CombatManager.h"
@@ -6,6 +7,7 @@
 #include "Creature.h"
 #include "CreatureAI.h"
 #include "DynamicObject.h"
+#include "GameObject.h"
 #include "GridNotifiersImpl.h"
 #include "Group.h"
 #include "GroupReference.h"
@@ -246,27 +248,34 @@ std::vector<Player const*> EncounterTanks(Player const& player, Player const& an
     return tanks;
 }
 
-Unit* AssignTankTarget(Player const& player, std::span<Player const* const> tanks, std::span<Unit* const> targets)
+Unit* AssignTankTarget(Player const& player, std::span<Player const* const> tanks, std::span<Unit* const> targets,
+    std::size_t priorityCount = 0)
 {
     std::vector<Player const*> available(tanks.begin(), tanks.end());
     std::vector<Player const*> assigned(targets.size());
-    for (std::size_t i = 0; i < targets.size(); ++i)
+    auto assign = [&](std::size_t first, std::size_t last)
     {
-        Unit const* victim = targets[i]->GetVictim();
-        auto tank = victim ? std::ranges::find(available, victim->ToPlayer()) : available.end();
-        if (tank != available.end())
+        for (std::size_t i = first; i < last && !available.empty(); ++i)
         {
-            assigned[i] = *tank;
-            available.erase(tank);
+            Unit const* victim = targets[i]->GetVictim();
+            auto tank = victim ? std::ranges::find(available, victim->ToPlayer()) : available.end();
+            if (tank != available.end())
+            {
+                assigned[i] = *tank;
+                available.erase(tank);
+            }
         }
-    }
 
-    for (std::size_t i = 0; i < targets.size() && !available.empty(); ++i)
-        if (!assigned[i])
-        {
-            assigned[i] = available.front();
-            available.erase(available.begin());
-        }
+        for (std::size_t i = first; i < last && !available.empty(); ++i)
+            if (!assigned[i])
+            {
+                assigned[i] = available.front();
+                available.erase(available.begin());
+            }
+    };
+
+    assign(0, priorityCount);
+    assign(priorityCount, targets.size());
 
     auto const slot = std::ranges::find(assigned, &player);
     return slot == assigned.end() ? nullptr : targets[slot - assigned.begin()];
@@ -3401,16 +3410,23 @@ void StopCombatPet(Player& player)
 
 namespace
 {
+constexpr uint32 OnyxiaEntry = 10184;
+constexpr uint32 OnyxiaFireball = 18392;
+constexpr uint32 OnyxiaTremorTotem = 8143;
+constexpr uint32 OnyxiaHeatedGroundFirst = 22191;
+constexpr uint32 OnyxiaHeatedGroundLast = 22202;
+
 struct GroundHazard
 {
     Position Start;
     Position End;
     float Radius;
     ObjectGuid MovingSource{};
+    bool IgnoreHeight = false;
 
     float Clearance(Position const& point) const
     {
-        if (std::abs(point.GetPositionZ() - Start.GetPositionZ()) > 6.0f)
+        if (!IgnoreHeight && std::abs(point.GetPositionZ() - Start.GetPositionZ()) > 6.0f)
             return 100.0f;
 
         float const dx = End.GetPositionX() - Start.GetPositionX();
@@ -3432,6 +3448,7 @@ struct EncounterPlan
     bool Taunt = false;
     bool Hold = false;
     bool PrioritizeInterrupts = false;
+    bool ControlsPosition = false;
     uint32 PrioritySpell = 0;
     Creature* SpellClickTarget = nullptr;
     std::optional<Position> MoveTo;
@@ -3501,15 +3518,20 @@ void CollectHazards(Player& player, EncounterPlan& plan)
         {
             for (CurrentSpellTypes type : { CURRENT_GENERIC_SPELL, CURRENT_CHANNELED_SPELL })
                 if (Spell const* spell = creature->GetCurrentSpell(type))
-                    AddTelegraph(plan.Hazards, *creature, *spell);
+                    if (creature->GetEntry() != OnyxiaEntry || spell->GetSpellInfo()->Id != OnyxiaFireball)
+                        AddTelegraph(plan.Hazards, *creature, *spell);
         }
         else if (DynamicObject* ground = object->ToDynObject())
         {
             Unit const* caster = ground->GetCaster();
             SpellInfo const* spell = sSpellMgr->GetSpellInfo(ground->GetSpellId());
-            if (caster && spell && !spell->IsPositive() && !caster->GetAffectingPlayer() &&
-                caster->_IsValidAttackTarget(&player, spell, ground) && ground->GetRadius() > 0.0f)
-                AddCircle(plan.Hazards, ground->GetPosition(), ground->GetRadius());
+            if (!caster || !spell || caster->GetAffectingPlayer() || ground->GetRadius() <= 0.0f)
+                return;
+
+            bool const heatedGround = caster->GetEntry() == OnyxiaEntry && spell->Id >= OnyxiaHeatedGroundFirst &&
+                spell->Id <= OnyxiaHeatedGroundLast && player.IsValidAttackTarget(caster);
+            if (heatedGround || (!spell->IsPositive() && caster->_IsValidAttackTarget(&player, spell, ground)))
+                AddCircle(plan.Hazards, *ground, ground->GetRadius());
         }
     };
     Acore::WorldObjectWorker<decltype(collect)> worker(&player, collect,
@@ -4364,6 +4386,230 @@ void PlanAnubarak(Player& player, Player& owner, BotTalentBuild const& build, En
     else
         plan.Target = exposed ? boss : nullptr;
 }
+
+constexpr uint32 OnyxiaData = 0;
+constexpr uint32 OnyxianWhelp = 11262;
+constexpr uint32 OnyxianLairGuard = 36561;
+constexpr uint32 OnyxiaBlastNova = 68958;
+constexpr uint32 OnyxiaIgniteWeapon = 68959;
+constexpr uint32 OnyxiaBellowingRoar = 18431;
+constexpr uint32 OnyxiaFearWard = 6346;
+constexpr std::array OnyxiaDeepBreaths{ 17086u, 18351u, 18576u, 18609u, 18564u, 18584u, 18596u, 18617u };
+
+void CollectOnyxiaHazards(Player& player, Creature& boss, BotOnyxiaState& state, EncounterPlan& plan, TimePoint now)
+{
+    if (Spell const* cast = boss.GetCurrentSpell(CURRENT_GENERIC_SPELL);
+        cast && cast->getState() != SPELL_STATE_FINISHED)
+    {
+        SpellInfo const* spell = cast->GetSpellInfo();
+        if (std::ranges::find(OnyxiaDeepBreaths, spell->Id) != OnyxiaDeepBreaths.end())
+        {
+            state.BreathSpell = spell->Id;
+            state.BreathClear = now + Seconds{6};
+        }
+
+        if (spell->Id == OnyxiaFireball)
+            if (Unit const* target = cast->m_targets.GetUnitTarget(); target && target != &player)
+                AddCircle(plan.Hazards, *target, spell->Effects[EFFECT_0].CalcRadius(&boss));
+
+        if (spell->Id == OnyxiaBellowingRoar)
+            state.EruptionClear = now + Seconds{2};
+    }
+
+    // The first cast triggers successive damage patches with destinations in spell_target_position.
+    if (now < state.BreathClear)
+        for (uint32 spellId = state.BreathSpell, count = 0; spellId && count < 32; ++count)
+        {
+            SpellInfo const* spell = sSpellMgr->GetSpellInfo(spellId);
+            SpellTargetPosition const* destination = sSpellMgr->GetSpellTargetPosition(spellId, EFFECT_0);
+            if (!spell || !destination || destination->target_mapId != MAP_ONYXIAS_LAIR)
+                break;
+
+            Position const patch(destination->target_X, destination->target_Y, destination->target_Z);
+            plan.Hazards.push_back({ patch, patch, spell->Effects[EFFECT_0].CalcRadius(&boss) + 1.0f, {}, true });
+            spellId = spell->Effects[EFFECT_1].TriggerSpell;
+        }
+
+    if (now < state.EruptionClear)
+    {
+        auto collect = [&](WorldObject* object)
+        {
+            GameObject* fissure = object->ToGameObject();
+            if (!fissure || !fissure->isSpawned() || fissure->GetGoType() != GAMEOBJECT_TYPE_TRAP)
+                return;
+
+            uint32 const eruption = fissure->GetGOInfo()->trap.spellId;
+            if (eruption == 17731 || eruption == 69294)
+                if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(eruption))
+                    AddCircle(plan.Hazards, *fissure, spell->Effects[EFFECT_0].CalcRadius(fissure));
+        };
+        Acore::WorldObjectWorker<decltype(collect)> worker(&player, collect, GRID_MAP_TYPE_MASK_GAMEOBJECT);
+        Cell::VisitObjects(&player, worker, 40.0f);
+    }
+}
+
+void PlanOnyxiaGroundPosition(Player& player, Creature& boss, EncounterPlan& plan, bool tank, bool melee)
+{
+    if (boss.GetVictim() == &player && !tank)
+        return;
+
+    float const facing = tank ? boss.GetHomePosition().GetOrientation() + float(M_PI) : boss.GetOrientation();
+    float const alignment = std::cos(boss.GetAbsoluteAngle(&player) - facing);
+    bool const correctSide = tank ? alignment > 0.87f : std::abs(alignment) < 0.35f;
+    bool const inRange = melee ? player.IsWithinMeleeRange(&boss) :
+        player.IsWithinDistInMap(&boss, 23.0f) && player.IsWithinLOSInMap(&boss);
+    if (correctSide && inRange)
+        return;
+
+    float const meleeRadius = player.GetMeleeRange(&boss) - 3.0f;
+    float const radius = melee ? meleeRadius : boss.GetCombatReach() + 12.0f;
+    float best = 100.0f;
+    std::array const angles = tank ? std::array{ 0.0f, -0.35f, 0.35f, 0.46f, -0.46f }
+                                  : std::array{ float(M_PI) / 2, -float(M_PI) / 2, 1.3f, -1.3f, 1.8f };
+    for (float offset : angles)
+    {
+        float const angle = facing + offset;
+        float const x = boss.GetPositionX() + std::cos(angle) * radius;
+        float const y = boss.GetPositionY() + std::sin(angle) * radius;
+        float const z = player.GetMapHeight(x, y, boss.GetPositionZ() + 4.0f);
+        Position const destination(x, y, z);
+        float const distance = player.GetExactDist(destination);
+        if (z <= INVALID_HEIGHT || distance <= 2.0f || distance >= best ||
+            (melee && boss.GetExactDist(destination) >= player.GetMeleeRange(&boss)) ||
+            HazardClearance(destination, plan.Hazards) < 0.0f || !player.IsWithinLOS(x, y, z))
+            continue;
+
+        best = distance;
+        plan.MoveTo = destination;
+    }
+}
+
+void PlanOnyxiaFear(Player& player, Creature& boss, bool airborne, EncounterPlan& plan)
+{
+    bool const roaring = IsCastingEncounterSpell(boss, OnyxiaBellowingRoar);
+    if (player.getClass() == CLASS_WARRIOR && (player.HasFearAura() || (roaring && boss.GetVictim() == &player)))
+    {
+        plan.PrioritySpell = 18499; // Berserker Rage
+        plan.ActionTarget = &player;
+    }
+    else if (player.getClass() == CLASS_PRIEST)
+    {
+        Unit* victim = airborne ? FindPartyTank(player) : boss.GetVictim();
+        if (victim && victim->IsPlayer() && player.IsValidAssistTarget(victim) && !victim->HasAura(OnyxiaFearWard))
+        {
+            plan.PrioritySpell = OnyxiaFearWard;
+            plan.ActionTarget = victim;
+        }
+    }
+    else if (player.getClass() == CLASS_SHAMAN)
+    {
+        Creature const* totem = FindShamanTotem(player, SUMMON_SLOT_TOTEM_EARTH);
+        if (!totem || !totem->IsAlive() || totem->GetEntry() != 5913 || !player.IsWithinDistInMap(totem, 23.0f))
+        {
+            plan.PrioritySpell = OnyxiaTremorTotem;
+            plan.ActionTarget = &player;
+        }
+    }
+}
+
+void PlanOnyxia(Player& player, Player& owner, BotTalentBuild const& build, EncounterPlan& plan,
+    BotOnyxiaState& state, TimePoint now)
+{
+    Creature* boss = player.GetInstanceScript()->GetCreature(OnyxiaData);
+    if (!boss || !boss->IsAlive())
+        return;
+
+    if (state.Boss != boss->GetGUID())
+        state = { boss->GetGUID() };
+
+    CollectOnyxiaHazards(player, *boss, state, plan, now);
+    // Passive also covers the approach to takeoff and the pause just after touchdown.
+    bool const airborne = boss->IsFlying() || boss->HasReactState(REACT_PASSIVE);
+    bool const tank = build.Role == BotRole::Tank;
+    bool const healer = build.Role == BotRole::Healer;
+    bool const melee = GetCombatBehavior(build).Style == CombatStyle::Melee;
+
+    std::vector<Unit*> adds;
+    for (Creature* add : RaidCreatures(player, { OnyxianWhelp, OnyxianLairGuard }))
+    {
+        if (!add->IsInCombat() || !CanAttack(player, *add))
+            continue;
+
+        if (add->GetEntry() == OnyxianLairGuard && IsCastingEncounterSpell(*add, OnyxiaBlastNova))
+            plan.InterruptTargets.push_back(add);
+
+        if (!melee || now >= state.BreathClear || HazardClearance(*add, plan.Hazards) >= 0.0f)
+            adds.push_back(add);
+    }
+
+    std::ranges::sort(adds, {}, [](Unit const* add)
+    {
+        return std::tuple(add->GetEntry() != OnyxianLairGuard, add->GetHealthPct(), add->GetGUID().GetRawValue());
+    });
+
+    if (tank)
+    {
+        auto tanks = EncounterTanks(player, owner);
+        Unit* victim = boss->GetVictim();
+        auto const presentTank = victim ? std::ranges::find(tanks, victim->ToPlayer()) : tanks.end();
+        Player const* bossTank = presentTank != tanks.end() ? *presentTank : tanks.empty() ? &player : tanks.front();
+        if (victim == &owner && presentTank == tanks.end() && owner.HasTankSpec())
+            bossTank = &owner;
+
+        if (!airborne && bossTank == &player && CanAttack(player, *boss))
+        {
+            plan.Target = boss;
+            plan.Taunt = victim != &player;
+            plan.ControlsPosition = true;
+            if (victim == &player)
+                PlanOnyxiaGroundPosition(player, *boss, plan, true, true);
+        }
+        else if (!adds.empty())
+        {
+            if (!airborne)
+                std::erase(tanks, bossTank);
+
+            auto const firstWhelp = std::ranges::find(adds, OnyxianWhelp, &Unit::GetEntry);
+            std::size_t const guardCount = firstWhelp - adds.begin();
+            plan.Target = tanks.empty() ? adds.front() : AssignTankTarget(player, tanks, adds, guardCount);
+            plan.Taunt = plan.Target != nullptr;
+        }
+
+        if (!plan.Target)
+            plan.Hold = true;
+    }
+    else if (healer)
+    {
+        if (!airborne)
+            PlanOnyxiaGroundPosition(player, *boss, plan, false, false);
+    }
+    else if (!adds.empty() && (!airborne || melee || adds.front()->GetEntry() == OnyxianLairGuard ||
+                              adds.size() >= 5 || !CanAttack(player, *boss)))
+        plan.Target = adds.front();
+    else if ((!airborne || !melee) && CanAttack(player, *boss))
+    {
+        plan.Target = boss;
+        if (!airborne)
+        {
+            plan.ControlsPosition = true;
+            PlanOnyxiaGroundPosition(player, *boss, plan, false, melee);
+        }
+    }
+    else
+        plan.Hold = true;
+
+    if (boss->GetHealthPct() <= 40.0f)
+        PlanOnyxiaFear(player, *boss, airborne, plan);
+
+    if (!plan.PrioritySpell && plan.Target && plan.Target->GetEntry() == OnyxianLairGuard &&
+        HasEncounterAura(*plan.Target, OnyxiaIgniteWeapon))
+    {
+        if (player.getClass() == CLASS_ROGUE)
+            plan.PrioritySpell = 51722; // Dismantle
+        else if (player.getClass() == CLASS_WARRIOR)
+            plan.PrioritySpell = 676; // Disarm
+    }
+}
 }
 
 BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBuild const& build,
@@ -4390,13 +4636,21 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
         { TwinValkyr, PlanTwinValkyr },
         { Anubarak, PlanAnubarak },
     };
-    if (InstanceScript const* instance = player.GetMapId() == TrialOfTheCrusader ? player.GetInstanceScript() : nullptr)
+    InstanceScript const* instance = player.GetInstanceScript();
+    if (instance && player.GetMapId() == TrialOfTheCrusader)
+    {
         for (Strategy const& strategy : strategies)
             if (instance->GetBossState(strategy.Boss) == IN_PROGRESS)
             {
                 strategy.Plan(player, owner, build, plan);
                 break;
             }
+    }
+
+    if (instance && player.GetMapId() == MAP_ONYXIAS_LAIR && instance->GetBossState(OnyxiaData) == IN_PROGRESS)
+        PlanOnyxia(player, owner, build, plan, state.Onyxia, now);
+    else
+        state.Onyxia = {};
 
     if (!plan.Target && !plan.Hold && build.Role == BotRole::Tank && player.GetMap()->IsDungeon())
     {
@@ -4405,6 +4659,7 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
     }
 
     state.Encounter.Target = plan.Target ? plan.Target->GetGUID() : ObjectGuid::Empty;
+    state.Encounter.ControlsPosition = plan.ControlsPosition;
     state.Encounter.Pause = MoveForEncounter(player, state, plan) || plan.Hold;
     state.Encounter.StopCombat = state.Encounter.Pause && !plan.Target;
     if (!state.Encounter.Pause)
@@ -4418,7 +4673,9 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
             }) ||
             (plan.Taunt && plan.Target && TauntAssignedTarget(player, *plan.Target)) ||
             (plan.PrioritySpell && actionTarget && !player.IsNonMeleeSpellCast(false, false, true) &&
-             TryCombatSpell(player, *actionTarget, plan.PrioritySpell));
+             (plan.PrioritySpell == OnyxiaTremorTotem
+                ? CastShamanTotem(player, SUMMON_SLOT_TOTEM_EARTH, OnyxiaTremorTotem)
+                : TryCombatSpell(player, *actionTarget, plan.PrioritySpell)));
     }
 
     return state.Encounter;
@@ -4436,6 +4693,8 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
         return;
 
     CombatBehavior const& behavior = GetCombatBehavior(build, duel);
+    bool const useClassPosition = behavior.Position &&
+        !(state.Encounter.ControlsPosition && state.Encounter.Target == targetGuid);
     bool const hunter = build.Class == CLASS_HUNTER;
     bool const hunterMelee = hunter &&
         (!player.GetWeaponForAttack(RANGED_ATTACK, true) || player.IsWithinMeleeRange(target));
@@ -4481,7 +4740,7 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
 
     if (style != CombatStyle::Melee)
     {
-        if ((!behavior.Position || !behavior.Position(player, owner, *target, state, now)) && behavior.Act)
+        if ((!useClassPosition || !behavior.Position(player, owner, *target, state, now)) && behavior.Act)
             behavior.Act(player, owner, *target);
 
         return;
@@ -4496,7 +4755,7 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
     MotionMaster* motion = player.GetMotionMaster();
     if (sameTarget && player.HasUnitState(UNIT_STATE_MELEE_ATTACKING))
     {
-        if (behavior.Position && behavior.Position(player, owner, *target, state, now))
+        if (useClassPosition && behavior.Position(player, owner, *target, state, now))
             return;
 
         if (motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == CHASE_MOTION_TYPE)

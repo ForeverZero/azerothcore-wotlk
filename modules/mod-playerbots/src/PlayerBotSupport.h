@@ -18,6 +18,15 @@ struct BotEncounterDecision
     ObjectGuid Target;
     bool Pause = false;
     bool StopCombat = false;
+    bool ControlsPosition = false;
+};
+
+struct BotOnyxiaState
+{
+    ObjectGuid Boss;
+    uint32 BreathSpell = 0;
+    TimePoint BreathClear{};
+    TimePoint EruptionClear{};
 };
 
 struct BotCombatState
@@ -28,6 +37,7 @@ struct BotCombatState
     ObjectGuid FollowTarget;
     BotEncounterDecision Encounter;
     std::optional<Position> MechanicDestination;
+    BotOnyxiaState Onyxia;
 };
 
 bool BuffNearbyParty(Player& caster);

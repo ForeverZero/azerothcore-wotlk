@@ -156,6 +156,13 @@ on normal difficulty.
   through the ice. Tanks bring Burrowers onto Permafrost. During Leeching Swarm, healers prioritize tanks
   and Penetrating Cold targets and leave other allies at lower health.
 
+In Onyxia's Lair, the main tank positions Onyxia facing away from the entrance while other bots fighting
+near her use the flanks. In the air phase, melee and tanks pick up Lair Guards and Whelps while ranged
+damage dealers can keep attacking Onyxia. Bots move out of the active Deep Breath trail, Heated Ground,
+Fireball splash and Blast Nova. Warriors and rogues can disarm a guard using Ignite Weapon. At landing,
+the main tank tries to take Onyxia back, priests can protect the tank with Fear Ward, and shamans and
+warriors can respond with Tremor Totem and Berserker Rage. Bots also move away from lava fissures during Roar.
+
 While nearby party members are still fighting, shaman bots can use Reincarnation and druid bots can use
 Rebirth, giving fallen healers and tanks priority. Warlock bots prepare a Soulstone out of combat and bind it
 to an eligible healer or tank. The abilities use their normal spell and item cooldowns.
