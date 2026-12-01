@@ -38,6 +38,13 @@ struct BotEyeVehicleState
     bool ShieldedForSurge = false;
 };
 
+struct BotUlduarVehicleState
+{
+    ObjectGuid Seat;
+    TimePoint NextUpdate{};
+    std::optional<Position> Destination;
+};
+
 struct BotCombatState
 {
     TimePoint NextPositionCheck{};
@@ -48,6 +55,7 @@ struct BotCombatState
     std::optional<Position> MechanicDestination;
     BotOnyxiaState Onyxia;
     BotEyeVehicleState EyeVehicle;
+    BotUlduarVehicleState UlduarVehicle;
 };
 
 bool BuffNearbyParty(Player& caster);
