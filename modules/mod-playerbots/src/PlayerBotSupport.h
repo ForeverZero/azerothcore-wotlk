@@ -38,7 +38,7 @@ struct BotEyeVehicleState
     bool ShieldedForSurge = false;
 };
 
-struct BotUlduarVehicleState
+struct BotRaidVehicleState
 {
     ObjectGuid Seat;
     TimePoint NextUpdate{};
@@ -55,7 +55,12 @@ struct BotCombatState
     std::optional<Position> MechanicDestination;
     BotOnyxiaState Onyxia;
     BotEyeVehicleState EyeVehicle;
-    BotUlduarVehicleState UlduarVehicle;
+    BotRaidVehicleState UlduarVehicle;
+    BotRaidVehicleState IcecrownVehicle;
+    ObjectGuid IcecrownSavedShirt;
+    ObjectGuid IcecrownLandingShip;
+    Position IcecrownLandingOffset;
+    TimePoint IcecrownLandingUntil{};
     std::optional<Position> UlduarVezaxCrash;
     TimePoint UlduarVezaxCrashUntil{};
     TimePoint UlduarYoggPortalReady{};

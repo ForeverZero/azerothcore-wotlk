@@ -8,10 +8,12 @@
 #include "CreatureAI.h"
 #include "DynamicObject.h"
 #include "GameObject.h"
+#include "GameTime.h"
 #include "GridNotifiersImpl.h"
 #include "Group.h"
 #include "GroupReference.h"
 #include "InstanceScript.h"
+#include "Item.h"
 #include "ItemTemplate.h"
 #include "LFGMgr.h"
 #include "LootMgr.h"
@@ -33,6 +35,7 @@
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "TemporarySummon.h"
+#include "Transport.h"
 #include "Vehicle.h"
 #include "WorldSession.h"
 #include "../../../src/server/scripts/Northrend/Naxxramas/naxxramas.h"
@@ -3472,11 +3475,15 @@ struct EncounterPlan
     bool ControlsPosition = false;
     bool PreserveChannel = false;
     bool CancelCast = false;
+    bool Fly = false;
+    bool EncounterGrantedSpell = false;
     uint32 PrioritySpell = 0;
     Creature* SpellClickTarget = nullptr;
     int8 SpellClickSeat = -1;
     GameObject* UseObject = nullptr;
     Item* UseItem = nullptr;
+    std::optional<SpellCastTargets> ItemTargets;
+    Creature* GossipTarget = nullptr;
     Creature* LootCreature = nullptr;
     uint8 LootSlot = 0;
     std::optional<Position> MoveTo;
@@ -3664,7 +3671,11 @@ bool MoveForEncounter(Player& player, BotCombatState& state, EncounterPlan const
 
     state.MechanicDestination = destination;
     player.InterruptNonMeleeSpells(false);
-    motion->MovePoint(CombatPositionPoint, *destination, FORCED_MOVEMENT_RUN, 0.0f, true, false);
+    if (plan.Fly)
+        motion->MovePoint(CombatPositionPoint, *destination, FORCED_MOVEMENT_FLY, 0.0f, false, true, AnimTier::Fly);
+    else
+        motion->MovePoint(CombatPositionPoint, *destination, FORCED_MOVEMENT_RUN, 0.0f, true, false);
+
     return true;
 }
 
@@ -6875,7 +6886,7 @@ void OverloadLeviathan(Player& player, Player& owner, Creature& seat, BotTalentB
         behavior.Act(player, owner, *turret);
 }
 
-void DriveTo(Creature& vehicle, std::optional<Position> const& destination, BotUlduarVehicleState& state)
+void DriveTo(Creature& vehicle, std::optional<Position> const& destination, BotRaidVehicleState& state)
 {
     if (!destination)
     {
@@ -6990,7 +7001,7 @@ void ControlTurret(Player& rider, Creature& mount, Unit& base, Creature* target,
 }
 
 void ControlDriver(Player& owner, Creature& vehicle, Creature* target, Creature* boss,
-    std::vector<GroundHazard> const& hazards, BotUlduarVehicleState& state)
+    std::vector<GroundHazard> const& hazards, BotRaidVehicleState& state)
 {
     uint32 const entry = vehicle.GetEntry();
     bool const pursued = boss && (boss->GetVictim() == &vehicle || HasEncounterAura(vehicle, Pursued)) &&
@@ -7073,7 +7084,7 @@ void ControlDriver(Player& owner, Creature& vehicle, Creature* target, Creature*
     }
 }
 
-bool UpdateVehicle(Player& player, Player& owner, BotTalentBuild const& build, BotUlduarVehicleState& state,
+bool UpdateVehicle(Player& player, Player& owner, BotTalentBuild const& build, BotRaidVehicleState& state,
     TimePoint now)
 {
     Unit* base = player.GetVehicleBase();
@@ -9219,16 +9230,1539 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
 }
 }
 
+namespace Icecrown
+{
+using Ulduar::AddHazards;
+using Ulduar::ApproachPoint;
+using Ulduar::IsMelee;
+using Ulduar::PlanEnemy;
+using Ulduar::WaitForMechanic;
+
+constexpr uint32 Marrowgar = 0, Deathwhisper = 1, Gunship = 2, Saurfang = 3, Festergut = 4, Rotface = 5;
+constexpr uint32 Putricide = 6, Council = 7, BloodQueen = 8, Svalna = 9, Valithria = 10, Sindragosa = 11;
+constexpr uint32 EnemyShipData = 40, InstanceTeamData = 27;
+constexpr uint32 BloodBeast = 38508, DarkNucleus = 38369;
+
+void AddFrontal(EncounterPlan& plan, Unit& caster, float angle, float length, float halfWidth)
+{
+    for (float offset : { -halfWidth, 0.0f, halfWidth })
+    {
+        Position const end(caster.GetPositionX() + length * std::cos(angle + offset),
+            caster.GetPositionY() + length * std::sin(angle + offset), caster.GetPositionZ());
+        plan.Hazards.push_back({ caster.GetPosition(), end, 5.0f, caster.GetGUID() });
+    }
+}
+
+bool PlanClick(Player& player, Creature& object, EncounterPlan& plan)
+{
+    if (!object.HasNpcFlag(UNIT_NPC_FLAG_SPELLCLICK) || !player.IsWithinLOSInMap(&object))
+        return false;
+
+    if (player.GetExactDist(object) < 4.5f)
+    {
+        plan.SpellClickTarget = &object;
+        return true;
+    }
+
+    if (!ApproachPoint(player, object, plan))
+        return false;
+
+    WaitForMechanic(plan);
+    return true;
+}
+
+void SelectPriorityAdds(Player& player, Player& owner, BotTalentBuild const& build, Unit* boss,
+    EncounterPlan& plan, std::vector<Unit*> const& adds)
+{
+    if (build.Role == BotRole::Tank)
+        PlanRaidTanks(player, owner, plan, boss, adds);
+    else if (build.Role == BotRole::Dps)
+    {
+        if (!adds.empty())
+            plan.Target = adds.front();
+        else if (boss)
+            plan.Target = boss;
+        else
+            WaitForMechanic(plan);
+    }
+}
+
+void PlanMarrowgar(Player& player, Player& owner, BotTalentBuild const& build, Creature& boss,
+    EncounterPlan& plan)
+{
+    constexpr uint32 BoneStorm = 69076, Spike = 36619, Coldflame = 36672;
+    AddHazards(player, plan, { Coldflame }, 3.5f);
+    auto const spikes = RaidAttackableAdds(player, { Spike });
+    bool const storm = HasEncounterAura(boss, BoneStorm) || IsCastingEncounterSpell(boss, BoneStorm);
+    if (storm)
+        AddCircle(plan.Hazards, boss, 12.0f, boss.GetGUID());
+
+    PlanEnemy(player, build, boss, plan);
+    if (!spikes.empty() && build.Role == BotRole::Dps)
+        plan.Target = spikes.front();
+    else if (storm && IsMelee(build))
+        WaitForMechanic(plan);
+
+    if (storm || build.Role != BotRole::Tank)
+        return;
+
+    if (Unit const* victim = boss.GetVictim(); victim && victim != &player && victim->IsPlayer() &&
+        player.GetExactDist2d(*victim) > 3.5f)
+        ApproachPoint(player, *victim, plan, 2.5f);
+
+    if (boss.GetVictim() == &player || boss.GetVictim() == &owner)
+        plan.Taunt = false;
+
+    if (boss.GetVictim() == &player && player.GetHealthPct() < 45.0f)
+        PlanRaidTankDefensive(player, plan);
+}
+
+void PlanDeathwhisper(Player& player, Player& owner, BotTalentBuild const& build, Creature& boss,
+    EncounterPlan& plan)
+{
+    constexpr uint32 ManaBarrier = 70842, DominateMind = 71289, Touch = 71204, Torpor = 71237;
+    constexpr uint32 Deformed = 38135, Empowered = 38136, ReanimatedFanatic = 38009, ReanimatedAdherent = 38010;
+    constexpr uint32 Frostbolt = 71420, FrostboltVolley = 72905, Shade = 38222;
+    AddHazards(player, plan, { Shade }, 8.0f);
+    if (HasEncounterAura(player, DominateMind))
+    {
+        WaitForMechanic(plan);
+        return;
+    }
+
+    PlanNaxxDecurse(player, owner, Torpor, plan);
+    bool const barrier = HasEncounterAura(boss, ManaBarrier);
+    auto adds = RaidAttackableAdds(player,
+        { 37890, 37949, Deformed, Empowered, ReanimatedFanatic, ReanimatedAdherent });
+    if (build.Role == BotRole::Dps)
+    {
+        std::erase_if(adds, [&](Unit const* add)
+        {
+            bool const physical = IsMelee(build) || build.Class == CLASS_HUNTER;
+            return physical ? add->GetEntry() == ReanimatedFanatic : add->GetEntry() == ReanimatedAdherent;
+        });
+        std::ranges::stable_sort(adds, {}, [](Unit const* add)
+        {
+            return add->GetEntry() == Deformed ? 0 : add->GetEntry() == Empowered ? 1 : 2;
+        });
+    }
+
+    SelectPriorityAdds(player, owner, build, barrier && build.Role == BotRole::Tank ? nullptr : &boss, plan, adds);
+    if (!barrier && build.Role == BotRole::Tank && (!plan.Target || plan.Target == &boss))
+    {
+        if (player.GetMap()->IsHeroic())
+        {
+            // Heroic Deathwhisper is immune to taunts. The free tank builds threat before the active tank holds.
+            if (boss.GetVictim() == &player && EncounterStacks(player, Touch) >= 4 &&
+                RaidTanksNearBoss(player, owner, boss).size() > 1)
+                WaitForMechanic(plan);
+            else
+            {
+                plan.Target = &boss;
+                plan.Hold = false;
+                plan.Taunt = false;
+            }
+        }
+        else if (plan.Target == &boss)
+            PlanRaidTankSwap(player, owner, boss, 3, [](Player const& tank) { return EncounterStacks(tank, Touch); },
+                plan);
+    }
+
+    uint32 const control = player.getClass() == CLASS_MAGE ? 118 :
+        player.getClass() == CLASS_SHAMAN ? 51514 : player.getClass() == CLASS_DRUID ? 33786 : 0;
+    if (control && ReadySpell(player, control))
+        if (Group const* group = player.GetGroup())
+            for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+                if (Player* ally = ref->GetSource(); ally && ally != &player && ally->IsAlive() &&
+                    HasEncounterAura(*ally, DominateMind) && player.IsValidAttackTarget(ally) &&
+                    !ally->HasAuraType(SPELL_AURA_MOD_CONFUSE) && !ally->HasAuraType(SPELL_AURA_MOD_STUN) &&
+                    player.IsWithinDistInMap(ally, 28.0f) && player.IsWithinLOSInMap(ally))
+                {
+                    plan.ActionTarget = ally;
+                    plan.PrioritySpell = control;
+                    plan.Hold = false;
+                    break;
+                }
+
+    if (IsCastingEncounterSpell(boss, Frostbolt) || IsCastingEncounterSpell(boss, FrostboltVolley))
+    {
+        plan.InterruptTargets.push_back(&boss);
+        plan.PrioritizeInterrupts = true;
+    }
+
+    for (Unit* add : adds)
+        if (IsCastingEncounterSpell(*add, 70594) || IsCastingEncounterSpell(*add, 70906))
+            plan.InterruptTargets.push_back(add);
+}
+
+void PlanSaurfang(Player& player, Player& owner, BotTalentBuild const& build, Creature& boss, EncounterPlan& plan)
+{
+    constexpr uint32 RuneOfBlood = 72410, Mark = 72293;
+    auto const beasts = RaidAttackableAdds(player, { BloodBeast });
+    for (Unit* beast : beasts)
+        if (beast->GetVictim() == &player || IsMelee(build))
+            AddCircle(plan.Hazards, *beast, 7.0f, beast->GetGUID());
+
+    PlanEnemy(player, build, boss, plan);
+    if (build.Role == BotRole::Tank)
+        PlanRaidTankSwap(player, owner, boss, 1, [](Player const& tank) -> uint8
+        {
+            return HasEncounterAura(tank, RuneOfBlood) ? 1 : 0;
+        }, plan);
+    else if (build.Role == BotRole::Dps && !beasts.empty() && !IsMelee(build))
+        plan.Target = beasts.front();
+    else if (build.Role == BotRole::Healer)
+        VisitHealingParty(player, owner, [&](Player& ally)
+        {
+            if (HasEncounterAura(ally, Mark) && ally.GetHealthPct() < 65.0f &&
+                (!plan.Target || ally.GetHealthPct() < plan.Target->GetHealthPct()))
+                plan.Target = &ally;
+        });
+
+    if (!IsMelee(build) && (build.Role == BotRole::Healer || (build.Role == BotRole::Dps && beasts.empty())))
+        PlanRaidSpread(player, owner, boss, 12.0f, false, plan);
+}
+
+void PlanFestergut(Player& player, Player& owner, BotTalentBuild const& build, Creature& boss, EncounterPlan& plan)
+{
+    constexpr uint32 GasSpore = 69278, Inoculated = 69291, GastricBloat = 72219, PungentBlight = 69195;
+    std::vector<Player*> spores;
+    VisitHealingParty(player, owner, [&](Player& ally)
+    {
+        if (HasEncounterAura(ally, GasSpore))
+            spores.push_back(&ally);
+    });
+
+    PlanEnemy(player, build, boss, plan);
+    if (build.Role == BotRole::Tank)
+    {
+        PlanRaidTankSwap(player, owner, boss, 8, [](Player const& tank) { return EncounterStacks(tank, GastricBloat); },
+            plan);
+        if (boss.GetVictim() == &player &&
+            (IsCastingEncounterSpell(boss, PungentBlight) || player.GetHealthPct() < 45.0f))
+            PlanRaidTankDefensive(player, plan);
+    }
+
+    if (!spores.empty())
+    {
+        auto const nearBoss = [&](Player const* ally) { return boss.GetExactDist2dSq(*ally); };
+        std::ranges::sort(spores, {}, nearBoss);
+        Player* const meleeSpore = spores.front();
+        Player* const rangedSpore = spores.back();
+        Position melee = boss.GetPosition();
+        float const angle = boss.GetOrientation() + float(M_PI) / 2.0f;
+        melee.Relocate(melee.GetPositionX() + std::cos(angle) * 6.0f,
+            melee.GetPositionY() + std::sin(angle) * 6.0f, melee.GetPositionZ());
+        if (meleeSpore == &player && build.Role != BotRole::Tank)
+            ApproachPoint(player, melee, plan, 3.0f);
+        else if (rangedSpore == &player && spores.size() > 1 && player.GetExactDist2d(boss) < 17.0f)
+            PlanFlee(player, boss, plan);
+        else if (!HasEncounterAura(player, GasSpore) && EncounterStacks(player, Inoculated) < 3)
+        {
+            Player* const spore = (IsMelee(build) || build.Role == BotRole::Tank) ? meleeSpore : rangedSpore;
+            if (boss.GetVictim() != &player && player.GetExactDist2d(*spore) > 5.0f)
+                ApproachPoint(player, *spore, plan, 4.0f);
+        }
+
+        if (build.Role != BotRole::Tank)
+            plan.ControlsPosition = true;
+
+        return;
+    }
+
+    if (build.Role != BotRole::Tank && !IsMelee(build))
+        PlanRaidSpread(player, owner, boss, 9.0f, false, plan);
+}
+
+void PlanRotface(Player& player, Player& owner, BotTalentBuild const& build, Creature& boss, EncounterPlan& plan)
+{
+    constexpr uint32 Infection = 69674, Spray = 69508, BigOoze = 36899, LittleOoze = 36897;
+    constexpr uint32 OozeFlood = 69788, Explosion = 69839;
+    AddHazards(player, plan, { 37006, 38107 }, 7.0f);
+    for (Creature* puddle : RaidCreatures(player, { 37013 }))
+        if (HasEncounterAura(*puddle, OozeFlood) || HasEncounterAura(*puddle, 69785))
+            AddCircle(plan.Hazards, *puddle, 8.0f, puddle->GetGUID());
+
+    if (HasEncounterAura(boss, Spray) || IsCastingEncounterSpell(boss, Spray))
+        AddFrontal(plan, boss, boss.GetOrientation(), 36.0f, 0.45f);
+
+    auto const big = RaidAttackableAdds(player, { BigOoze });
+    for (Unit* ooze : big)
+        if (IsCastingEncounterSpell(*ooze, Explosion))
+            AddCircle(plan.Hazards, *ooze, 14.0f, ooze->GetGUID());
+
+    bool const infected = HasEncounterAura(player, Infection);
+    if (infected)
+    {
+        auto const little = RaidAttackableAdds(player, { LittleOoze });
+        Unit* merge = !big.empty() ? big.front() : !little.empty() ? little.front() : nullptr;
+        if (merge && player.GetExactDist2d(*merge) > 5.0f)
+        {
+            ApproachPoint(player, *merge, plan, 4.0f);
+            WaitForMechanic(plan);
+            return;
+        }
+
+        if (!merge && player.GetExactDist2d(boss.GetHomePosition()) < 19.0f && boss.GetVictim() != &player)
+        {
+            PlanFlee(player, boss.GetHomePosition(), plan);
+            WaitForMechanic(plan);
+            return;
+        }
+    }
+
+    // A dispel creates a small ooze at the infected player's feet.
+    if (player.getClass() == CLASS_PALADIN || player.getClass() == CLASS_PRIEST || player.getClass() == CLASS_SHAMAN)
+        VisitHealingParty(player, owner, [&](Player& ally)
+        {
+            if (plan.ActionTarget || !HasEncounterAura(ally, Infection) ||
+                !std::ranges::any_of(big, [&](Unit const* ooze) { return ally.GetExactDist2d(*ooze) < 6.0f; }))
+                return;
+
+            uint32 const spell = player.getClass() == CLASS_PALADIN ? Cleanse :
+                player.getClass() == CLASS_PRIEST ? CureDisease : player.HasSpell(CleanseSpirit) ? CleanseSpirit :
+                CureToxins;
+            if (ReadySpell(player, spell) && player.IsWithinDistInMap(&ally, 30.0f) &&
+                player.IsWithinLOSInMap(&ally))
+            {
+                plan.PrioritySpell = spell;
+                plan.ActionTarget = &ally;
+            }
+        });
+
+    PlanEnemy(player, build, boss, plan);
+    if (build.Role != BotRole::Tank || big.empty())
+        return;
+
+    PlanRaidTanks(player, owner, plan, &boss, big);
+    if (plan.Target && plan.Target->GetEntry() == BigOoze && plan.Target->GetVictim() == &player)
+    {
+        Position const& center = boss.GetHomePosition();
+        float const fromCenter = center.GetAbsoluteAngle(&player);
+        float const direction = fromCenter + 0.48f;
+        Position const kite(center.GetPositionX() + std::cos(direction) * 22.0f,
+            center.GetPositionY() + std::sin(direction) * 22.0f, center.GetPositionZ());
+        if (player.GetExactDist2d(*plan.Target) < 12.0f)
+            ApproachPoint(player, kite, plan, 2.0f);
+
+        plan.HoldTaunt = plan.Target;
+        WaitForMechanic(plan);
+    }
+}
+
+constexpr uint32 GasCloud = 37562, VolatileOoze = 37697, SlimePuddle = 37690;
+constexpr uint32 Abomination10 = 37672, Abomination25 = 38285, ProfessorPhase = 2, ProfessorHasVehicle = 3;
+constexpr uint32 Plague = 70911, PlagueSickness = 70953, PlagueProtection = 70955, MutatedPlague = 72451;
+constexpr uint32 OozeAdhesive = 70447, GasBloat = 70672, GreenVariable = 74118, OrangeVariable = 74119;
+
+Player* AssignedAbomination(Player& observer, Player& owner, Creature& boss)
+{
+    auto const tanks = RaidTanksNearBoss(observer, owner, boss);
+    Player const* main = RaidMainTank(boss, tanks);
+    Player* candidate = nullptr;
+    std::tuple<int, uint64> best;
+    VisitHealingParty(observer, owner, [&](Player& ally)
+    {
+        if (!IsManagedBot(ally) || &ally == main || boss.GetVictim() == &ally || ally.GetVehicle())
+            return;
+
+        uint8 const role = PartyRole(ally);
+        if (!(role & (lfg::PLAYER_ROLE_TANK | lfg::PLAYER_ROLE_DAMAGE)))
+            return;
+
+        auto const rank = std::tuple((role & lfg::PLAYER_ROLE_TANK) ? 0 : 1, ally.GetGUID().GetRawValue());
+        if (!candidate || rank < best)
+        {
+            candidate = &ally;
+            best = rank;
+        }
+    });
+    return candidate;
+}
+
+void PlanUnboundPlague(Player& player, Player& owner, EncounterPlan& plan)
+{
+    Aura const* plague = player.GetAura(sSpellMgr->GetSpellIdForDifficulty(Plague, &player));
+    if (!plague)
+        plague = player.GetAura(Plague);
+
+    if (!plague)
+    {
+        VisitHealingParty(player, owner, [&](Player const& ally)
+        {
+            if (&ally != &player && HasEncounterAura(ally, Plague))
+                AddCircle(plan.Hazards, ally, 4.0f);
+        });
+        return;
+    }
+
+    if (GameTime::GetGameTime().count() - plague->GetApplyTime() < 9)
+    {
+        VisitHealingParty(player, owner, [&](Player const& ally)
+        {
+            if (&ally != &player)
+                AddCircle(plan.Hazards, ally, 4.0f);
+        });
+        return;
+    }
+
+    Player* next = nullptr;
+    float nearest = 26.0f;
+    VisitHealingParty(player, owner, [&](Player& ally)
+    {
+        float const distance = player.GetExactDist(ally);
+        if (&ally != &player && distance < nearest && ally.GetHealthPct() >= 70.0f &&
+            !(PartyRole(ally) & lfg::PLAYER_ROLE_TANK) && !HasEncounterAura(ally, PlagueSickness) &&
+            !HasEncounterAura(ally, PlagueProtection) && !HasEncounterAura(ally, OozeAdhesive) &&
+            !HasEncounterAura(ally, GasBloat) && HazardClearance(ally, plan.Hazards) >= 0.0f)
+        {
+            nearest = distance;
+            next = &ally;
+        }
+    });
+    if (next && ApproachPoint(player, *next, plan, 0.9f))
+        WaitForMechanic(plan);
+}
+
+void PlanProfessor(Player& player, Player& owner, BotTalentBuild const& build, Creature& boss, EncounterPlan& plan)
+{
+    for (Creature* sludge : RaidCreatures(player, { SlimePuddle }))
+        AddCircle(plan.Hazards, *sludge, std::clamp(4.0f * sludge->GetObjectScale(), 4.0f, 15.0f), sludge->GetGUID());
+
+    AddHazards(player, plan, { 38159 }, 11.0f);
+    PlanEnemy(player, build, boss, plan);
+
+    if (player.GetMap()->IsHeroic())
+    {
+        PlanUnboundPlague(player, owner, plan);
+        if (plan.Hold)
+            return;
+    }
+
+    if (boss.IsAIEnabled && boss.AI()->GetData(ProfessorPhase) < 3 &&
+        !boss.AI()->GetData(ProfessorHasVehicle) && AssignedAbomination(player, owner, boss) == &player)
+    {
+        if (GameObject* table = player.GetInstanceScript()->GetGameObject(16))
+        {
+            if (table->isSpawned() && !table->HasGameObjectFlag(GO_FLAG_NOT_SELECTABLE))
+            {
+                if (table->IsAtInteractDistance(&player) && player.IsWithinLOSInMap(table))
+                {
+                    plan.UseObject = table;
+                    WaitForMechanic(plan);
+                    return;
+                }
+
+                if (ApproachPoint(player, *table, plan))
+                {
+                    WaitForMechanic(plan);
+                    return;
+                }
+            }
+        }
+    }
+
+    auto adds = RaidAttackableAdds(player, { GasCloud, VolatileOoze });
+    for (Unit* add : adds)
+    {
+        if (add->GetEntry() == GasCloud && (add->GetVictim() == &player || HasEncounterAura(player, GasBloat)))
+        {
+            AddCircle(plan.Hazards, *add, 13.0f, add->GetGUID());
+            PlanFlee(player, *add, plan);
+            WaitForMechanic(plan);
+            return;
+        }
+    }
+
+    if (std::ranges::any_of(adds, [](Unit const* add) { return add->GetEntry() == VolatileOoze; }) &&
+        boss.GetVictim() != &player && !HasEncounterAura(player, Plague))
+    {
+        Player const* stuck = nullptr;
+        VisitHealingParty(player, owner, [&](Player const& ally)
+        {
+            if (&ally != &player && HasEncounterAura(ally, OozeAdhesive))
+                stuck = &ally;
+        });
+        if (stuck && player.GetExactDist2d(*stuck) > 6.0f)
+            ApproachPoint(player, *stuck, plan, 4.5f);
+    }
+
+    if (build.Role == BotRole::Tank && boss.IsAIEnabled && boss.AI()->GetData(ProfessorPhase) == 3)
+    {
+        PlanRaidTankSwap(player, owner, boss, 2,
+            [](Player const& tank) { return EncounterStacks(tank, MutatedPlague); }, plan);
+        if (boss.GetVictim() == &player)
+        {
+            if (HazardClearance(boss, plan.Hazards) < 0.0f)
+                if (auto clear = EscapeHazards(player, plan.Hazards, 5.0f))
+                    plan.MoveTo = clear;
+
+            if (player.GetHealthPct() < 45.0f)
+                PlanRaidTankDefensive(player, plan);
+        }
+    }
+    else if (build.Role == BotRole::Dps)
+    {
+        bool const green = HasEncounterAura(player, GreenVariable);
+        bool const orange = HasEncounterAura(player, OrangeVariable);
+        std::erase_if(adds, [&](Unit const* add)
+        {
+            return (green && add->GetEntry() == GasCloud) || (orange && add->GetEntry() == VolatileOoze);
+        });
+        if (!adds.empty())
+            plan.Target = adds.front();
+    }
+}
+
+bool UpdateAbomination(Player& player, Creature& mount, InstanceScript& instance, BotRaidVehicleState& state)
+{
+    Creature* boss = instance.GetCreature(Putricide);
+    if (!boss || instance.GetBossState(Putricide) != IN_PROGRESS ||
+        (boss->IsAIEnabled && boss->AI()->GetData(ProfessorPhase) == 3))
+    {
+        player.ExitVehicle();
+        return true;
+    }
+
+    uint32 const eat = mount.GetEntry() == Abomination25 ? 72527 : 70360;
+    auto const adds = RaidAttackableAdds(player, { GasCloud, VolatileOoze });
+    for (Unit* add : adds)
+        if (mount.GetPower(POWER_ENERGY) >= 45 && !HasEncounterAura(*add, 70539) &&
+            mount.IsWithinDistInMap(add, 48.0f) && Ulduar::CastVehicle(mount, 70539, *add))
+            return true;
+
+    if (Creature* slime = mount.FindNearestCreature(SlimePuddle, 65.0f))
+    {
+        if (mount.GetExactDist2d(*slime) < 6.0f)
+        {
+            Ulduar::DriveTo(mount, std::nullopt, state);
+            Ulduar::CastVehicle(mount, eat, *slime, true);
+        }
+        else
+            Ulduar::DriveTo(mount, slime->GetPosition(), state);
+
+        return true;
+    }
+
+    Unit* target = adds.empty() ? boss : adds.front();
+    if (mount.IsWithinMeleeRange(target))
+    {
+        Ulduar::DriveTo(mount, std::nullopt, state);
+        mount.SetInFront(target);
+        Ulduar::CastVehicle(mount, 70542, *target);
+    }
+    else
+        Ulduar::DriveTo(mount, target->GetPosition(), state);
+
+    return true;
+}
+
+void PlanCouncil(Player& player, Player& owner, BotTalentBuild const& build, InstanceScript& instance,
+    EncounterPlan& plan)
+{
+    constexpr uint32 KelesethData = 19, TaldaramData = 20, ValanarData = 21, Bomb = 38454;
+    constexpr uint32 Resonance = 71822, Vortex = 72039, ShadowPrison = 72999;
+    struct Prince
+    {
+        uint32 Data;
+        uint32 Invocation;
+    };
+    static constexpr Prince princes[] = { { KelesethData, 70981 }, { TaldaramData, 70982 }, { ValanarData, 70952 } };
+    std::vector<Unit*> targets;
+    Creature* empowered = nullptr;
+    Creature* keleseth = nullptr;
+    for (Prince const& prince : princes)
+        if (Creature* actor = instance.GetCreature(prince.Data);
+            actor && player.IsWithinDistInMap(actor, CombatAssistRange) && CanAttack(player, *actor))
+        {
+            targets.push_back(actor);
+            if (HasEncounterAura(*actor, prince.Invocation) || HasEncounterAura(*actor, 71596))
+                empowered = actor;
+
+            if (prince.Data == KelesethData)
+                keleseth = actor;
+        }
+
+    if (targets.empty())
+        return;
+
+    AddHazards(player, plan, { 38422, 38332, 38451 }, 10.0f);
+    if (Creature* valanar = instance.GetCreature(ValanarData); valanar && IsCastingEncounterSpell(*valanar, Vortex))
+        PlanRaidSpread(player, owner, *valanar, 13.0f, false, plan);
+
+    Player const* shadowTank = nullptr;
+    if (keleseth)
+    {
+        auto const tanks = RaidTanksNearBoss(player, owner, *keleseth);
+        if (Unit* victim = keleseth->GetVictim(); victim && victim->IsPlayer() &&
+            (victim->getClass() == CLASS_WARLOCK || std::ranges::find(tanks, victim->ToPlayer()) != tanks.end()))
+            shadowTank = victim->ToPlayer();
+        else if (tanks.size() >= 3)
+            shadowTank = tanks.back();
+        else
+            VisitHealingParty(player, owner, [&](Player const& ally)
+            {
+                if (IsManagedBot(ally) && ally.getClass() == CLASS_WARLOCK &&
+                    (!shadowTank || ally.GetGUID().GetRawValue() < shadowTank->GetGUID().GetRawValue()))
+                    shadowTank = &ally;
+            });
+    }
+
+    if (shadowTank == &player)
+    {
+        auto nuclei = RaidAttackableAdds(player, { DarkNucleus });
+        std::erase_if(nuclei, [&](Unit const* orb) { return orb->GetVictim() == &player; });
+        uint32 activeOrbs = 0;
+        for (Creature* orb : RaidCreatures(player, { DarkNucleus }))
+            activeOrbs += orb->GetVictim() == &player ? 1u : 0u;
+
+        if (!nuclei.empty() && activeOrbs < 3)
+            plan.Target = *std::ranges::min_element(nuclei, {},
+                [&](Unit const* orb) { return player.GetExactDistSq(*orb); });
+        else
+        {
+            plan.Target = keleseth;
+            plan.Taunt = build.Role == BotRole::Tank;
+        }
+
+        if (EncounterStacks(player, Resonance) < 2 && player.GetHealthPct() < 55.0f && build.Role == BotRole::Tank)
+            PlanRaidTankDefensive(player, plan);
+
+        return;
+    }
+
+    if (build.Role == BotRole::Tank)
+    {
+        if (shadowTank && keleseth)
+            std::erase(targets, keleseth);
+
+        PlanRaidTanks(player, owner, plan, nullptr, std::move(targets));
+        return;
+    }
+
+    if (build.Role == BotRole::Dps)
+    {
+        if (!IsMelee(build))
+        {
+            auto bombs = RaidAttackableAdds(player, { Bomb });
+            for (Unit* bomb : bombs)
+                if (bomb->GetPositionZ() - player.GetPositionZ() < 17.0f && player.IsWithinLOSInMap(bomb))
+                {
+                    plan.Target = bomb;
+                    return;
+                }
+        }
+
+        plan.Target = empowered;
+        if (!empowered)
+            WaitForMechanic(plan);
+    }
+
+    if (player.GetMap()->IsHeroic() && EncounterStacks(player, ShadowPrison) >= 7 && !plan.MoveTo &&
+        HazardClearance(player, plan.Hazards) >= 0.0f)
+        plan.ControlsPosition = true;
+}
+
+constexpr uint32 Bloodthirst = 70877, Bite = 71726, Uncontrollable = 70923;
+constexpr uint32 QueenEssence = 70867, PlayerEssence = 70879, Pact = 71340, Shadows = 71264;
+
+Player* BloodBiteTarget(Player& player, Player& owner)
+{
+    std::vector<Player*> vampires;
+    std::vector<Player*> victims;
+    VisitHealingParty(player, owner, [&](Player& ally)
+    {
+        if (HasEncounterAura(ally, Bloodthirst))
+            vampires.push_back(&ally);
+        else if (!HasEncounterAura(ally, QueenEssence) && !HasEncounterAura(ally, PlayerEssence) &&
+                 !HasEncounterAura(ally, Uncontrollable) && ally.GetHealthPct() >= 45.0f)
+            victims.push_back(&ally);
+    });
+    std::ranges::sort(vampires, {}, [](Player const* ally) { return ally->GetGUID().GetRawValue(); });
+    std::ranges::sort(victims, {}, [](Player const* ally)
+    {
+        return std::tuple(!(PartyRole(*ally) & lfg::PLAYER_ROLE_DAMAGE), ally->GetGUID().GetRawValue());
+    });
+
+    for (Player const* vampire : vampires)
+    {
+        auto target = std::ranges::find_if(victims, [&](Player const* ally)
+        {
+            return vampire->IsWithinDistInMap(ally, 45.0f) && vampire->IsWithinLOSInMap(ally);
+        });
+        if (vampire == &player)
+            return target == victims.end() ? nullptr : *target;
+
+        if (target != victims.end())
+            victims.erase(target);
+    }
+
+    return nullptr;
+}
+
+void PlanBloodQueen(Player& player, Player& owner, BotTalentBuild const& build, Creature& boss,
+    EncounterPlan& plan)
+{
+    constexpr uint32 BloodboltWhirl = 71772, InciteTerror = 73070, ShadowTrail = 38163;
+    for (Creature* trail : RaidCreatures(player, { ShadowTrail }))
+        if (!HasEncounterAura(player, Shadows) || player.GetExactDist2d(*trail) > 3.0f)
+            AddCircle(plan.Hazards, *trail, 4.0f, trail->GetGUID());
+
+    if (HasEncounterAura(player, Uncontrollable))
+    {
+        WaitForMechanic(plan);
+        return;
+    }
+
+    if (HasEncounterAura(player, Bloodthirst))
+    {
+        if (Player* target = BloodBiteTarget(player, owner))
+        {
+            if (player.IsWithinDistInMap(target, 5.0f) && player.IsWithinLOSInMap(target))
+            {
+                plan.PrioritySpell = Bite;
+                plan.EncounterGrantedSpell = true;
+                plan.CancelCast = true;
+                plan.ActionTarget = target;
+            }
+            else if (ApproachPoint(player, *target, plan, 3.5f))
+                WaitForMechanic(plan);
+
+            return;
+        }
+    }
+
+    PlanEnemy(player, build, boss, plan);
+    if (HasEncounterAura(player, Shadows))
+    {
+        if (player.GetExactDist2d(boss.GetHomePosition()) < 29.0f)
+            PlanFlee(player, boss.GetHomePosition(), plan);
+        else
+        {
+            Position const& center = boss.GetHomePosition();
+            float const around = center.GetAbsoluteAngle(&player) + 0.40f;
+            Position const wall(center.GetPositionX() + 30.0f * std::cos(around),
+                center.GetPositionY() + 30.0f * std::sin(around), player.GetPositionZ());
+            ApproachPoint(player, wall, plan);
+        }
+
+        WaitForMechanic(plan);
+        return;
+    }
+
+    if (HasEncounterAura(player, Pact))
+    {
+        Player* anchor = &player;
+        VisitHealingParty(player, owner, [&](Player& ally)
+        {
+            if (HasEncounterAura(ally, Pact) && ally.GetGUID().GetRawValue() < anchor->GetGUID().GetRawValue())
+                anchor = &ally;
+        });
+        if (anchor != &player && player.GetExactDist2d(*anchor) > 3.5f)
+            ApproachPoint(player, *anchor, plan, 2.5f);
+
+        if (build.Role == BotRole::Healer)
+            plan.ControlsPosition = true;
+        else
+            WaitForMechanic(plan);
+
+        return;
+    }
+
+    bool const airborne = boss.IsFlying() || IsCastingEncounterSpell(boss, BloodboltWhirl);
+    PlanRaidFear(player, boss, airborne, plan, InciteTerror);
+    if (airborne)
+    {
+        PlanRaidSpread(player, owner, boss, 10.0f, false, plan);
+        if (IsMelee(build) && !plan.PrioritySpell)
+            WaitForMechanic(plan);
+
+        return;
+    }
+
+    if (build.Role == BotRole::Tank)
+    {
+        plan.Taunt = !boss.GetVictim();
+        if (Unit const* tank = boss.GetVictim(); tank && tank != &player && tank->IsPlayer() &&
+            player.GetExactDist2d(*tank) > 3.5f)
+            ApproachPoint(player, *tank, plan, 2.5f);
+    }
+}
+
+void PlanSvalna(Player& player, Player& owner, BotTalentBuild const& build, Creature& boss, EncounterPlan& plan)
+{
+    constexpr uint32 Spear = 38248, RemoveSpear = 71462, Shield = 71463;
+    if (HasEncounterAura(boss, Shield))
+    {
+        SpellInfo const* remove = sSpellMgr->GetSpellInfo(RemoveSpear);
+        uint32 const itemId = remove ? remove->Effects[EFFECT_1].ItemType : 0;
+        if (Item* spear = itemId ? player.GetItemByEntry(itemId) : nullptr)
+        {
+            if (player.IsWithinDistInMap(&boss, 35.0f) && player.IsWithinLOSInMap(&boss))
+            {
+                plan.UseItem = spear;
+                plan.ItemTargets.emplace().SetUnitTarget(&boss);
+            }
+            else
+                ApproachPoint(player, boss, plan);
+
+            return;
+        }
+    }
+
+    for (Creature* spear : RaidCreatures(player, { Spear }))
+        if (build.Role == BotRole::Dps && PlanClick(player, *spear, plan))
+            return;
+
+    auto const captains = RaidAttackableAdds(player, { 37491, 37493, 37494, 37495 });
+    SelectPriorityAdds(player, owner, build, CanAttack(player, boss) ? &boss : nullptr, plan, captains);
+    for (Unit* captain : captains)
+        if (captain->HasUnitState(UNIT_STATE_CASTING) && captain->GetEntry() == 37491)
+            plan.InterruptTargets.push_back(captain);
+}
+
+constexpr uint32 DreamState = 70766, EmeraldVigor = 70873, TwistedNightmares = 71941;
+
+bool InDream(Player const& player)
+{
+    return player.GetMapId() == MAP_ICECROWN_CITADEL && player.HasAura(DreamState);
+}
+
+void PlanDream(Player& player, EncounterPlan& plan)
+{
+    Creature* cloud = nullptr;
+    float nearest = 80.0f;
+    for (Creature* candidate : RaidCreatures(player, { 37985, 38421 }))
+    {
+        float const distance = player.GetExactDist(*candidate);
+        if (distance < nearest && player.InSamePhase(candidate) && player.IsWithinLOSInMap(candidate))
+        {
+            nearest = distance;
+            cloud = candidate;
+        }
+    }
+
+    WaitForMechanic(plan);
+    if (cloud && nearest > 2.5f)
+    {
+        plan.MoveTo = cloud->GetPosition();
+        plan.Fly = true;
+    }
+}
+
+Creature* AssignedDreamPortal(Player& player, Player& owner, Creature& boss, EncounterPlan const& plan)
+{
+    auto entries = RaidCreatures(player, { 37945, 38430 });
+    entries.remove_if([&](Creature const* portal)
+    {
+        return !portal->HasNpcFlag(UNIT_NPC_FLAG_SPELLCLICK) || HazardClearance(*portal, plan.Hazards) < 0.0f;
+    });
+    if (entries.empty())
+        return nullptr;
+
+    std::vector<Player*> healers;
+    size_t surfaceHealers = 0;
+    bool danger = false;
+    VisitHealingParty(player, owner, [&](Player& ally)
+    {
+        if (InDream(ally))
+            return;
+
+        danger |= ally.GetHealthPct() < 35.0f;
+        bool const healer = (PartyRole(ally) & lfg::PLAYER_ROLE_HEALER) || (&ally == &owner && ally.HasHealSpec());
+        if (healer)
+        {
+            ++surfaceHealers;
+            if (IsManagedBot(ally) && !ally.IsImmobilizedState() && ally.GetHealthPct() > 55.0f)
+                healers.push_back(&ally);
+        }
+
+        if (!IsManagedBot(ally))
+            entries.remove_if([&](Creature const* portal) { return ally.GetTarget() == portal->GetGUID(); });
+    });
+
+    if (boss.GetHealthPct() >= 95.0f || danger || healers.empty())
+        return nullptr;
+
+    std::ranges::sort(healers, {}, [](Player const* healer)
+    {
+        int const stacks = EncounterStacks(*healer, EmeraldVigor) + EncounterStacks(*healer, TwistedNightmares);
+        return std::tuple(-stacks, healer->GetGUID().GetRawValue());
+    });
+
+    size_t const travelers = surfaceHealers > 1 ? std::min(healers.size(), surfaceHealers - 1) : 1;
+    healers.resize(travelers);
+    for (Player const* healer : healers)
+    {
+        auto best = entries.end();
+        float nearest = 32.0f;
+        for (auto it = entries.begin(); it != entries.end(); ++it)
+        {
+            float const distance = healer->GetExactDist(**it);
+            if (distance < nearest && healer->IsWithinLOSInMap(*it))
+            {
+                nearest = distance;
+                best = it;
+            }
+        }
+
+        if (healer == &player)
+            return best == entries.end() ? nullptr : *best;
+
+        if (best != entries.end())
+            entries.erase(best);
+    }
+
+    return nullptr;
+}
+
+void PlanValithria(Player& player, Player& owner, BotTalentBuild const& build, Creature& boss, EncounterPlan& plan)
+{
+    constexpr uint32 Skeleton = 36791, Suppresser = 37863, Archmage = 37868, Zombie = 37934;
+    constexpr uint32 Abomination = 37886, Worm = 37907, LayWaste = 69325, Volley = 70759, AcidBurst = 70744;
+    AddHazards(player, plan, { 38068, 37918 }, 7.0f);
+    auto adds = RaidAttackableAdds(player, { Skeleton, Suppresser, Archmage, Zombie, Abomination, Worm });
+    std::ranges::stable_sort(adds, {}, [](Unit const* enemy)
+    {
+        switch (enemy->GetEntry())
+        {
+            case Skeleton: return 0;
+            case Suppresser: return 1;
+            case Archmage: return 2;
+            case Zombie: return 3;
+            default: return 4;
+        }
+    });
+    for (Unit* add : adds)
+    {
+        if (IsCastingEncounterSpell(*add, Volley) || IsCastingEncounterSpell(*add, LayWaste))
+            plan.InterruptTargets.push_back(add);
+
+        if (add->GetEntry() == Zombie && (add->GetHealthPct() < 20.0f || IsCastingEncounterSpell(*add, AcidBurst)))
+            AddCircle(plan.Hazards, *add, 11.0f, add->GetGUID());
+    }
+
+    plan.PrioritizeInterrupts = true;
+    if (build.Role != BotRole::Healer)
+    {
+        if (IsMelee(build) && build.Role != BotRole::Tank)
+            std::erase_if(adds, [&](Unit const* add) { return HazardClearance(*add, plan.Hazards) < 0.0f; });
+
+        SelectPriorityAdds(player, owner, build, nullptr, plan, adds);
+        return;
+    }
+
+    if (Creature* portal = AssignedDreamPortal(player, owner, boss, plan); portal && PlanClick(player, *portal, plan))
+        return;
+
+    if (Unit* emergency = SelectHealingTarget(player, owner); emergency && emergency->GetHealthPct() < 35.0f)
+    {
+        plan.Target = emergency;
+        return;
+    }
+
+    plan.Target = &boss;
+    if (!player.IsWithinDistInMap(&boss, 36.0f) || !player.IsWithinLOSInMap(&boss))
+    {
+        ApproachPoint(player, boss, plan, 10.0f);
+        return;
+    }
+
+    // Explicit heals complete the encounter even when ordinary raid healing would stop at a high health threshold.
+    switch (player.getClass())
+    {
+        case CLASS_PALADIN: plan.PrioritySpell = 635; break;     // Holy Light
+        case CLASS_PRIEST: plan.PrioritySpell = 2060; break;    // Greater Heal
+        case CLASS_DRUID: plan.PrioritySpell = 5185; break;     // Healing Touch
+        case CLASS_SHAMAN: plan.PrioritySpell = 331; break;     // Healing Wave
+        default: break;
+    }
+    plan.ActionTarget = &boss;
+    plan.ControlsPosition = true;
+}
+
+bool BehindTomb(Player& player, Unit& source, std::list<Creature*> const& tombs, EncounterPlan& plan)
+{
+    if (tombs.empty())
+        return false;
+
+    float nearest = 70.0f * 70.0f;
+    std::optional<Position> cover;
+    for (Creature* tomb : tombs)
+    {
+        float const bearing = source.GetAbsoluteAngle(tomb);
+        float const x = tomb->GetPositionX() + 4.4f * std::cos(bearing);
+        float const y = tomb->GetPositionY() + 4.4f * std::sin(bearing);
+        float const z = player.GetMapHeight(x, y, tomb->GetPositionZ() + 3.0f);
+        Position const point(x, y, z);
+        float const distance = player.GetExactDistSq(point);
+        if (z <= INVALID_HEIGHT || distance >= nearest || HazardClearance(point, plan.Hazards) < 0.0f)
+            continue;
+
+        nearest = distance;
+        cover = point;
+    }
+
+    if (!cover)
+        return false;
+
+    if (nearest > 2.5f * 2.5f)
+        plan.MoveTo = cover;
+
+    WaitForMechanic(plan);
+    return true;
+}
+
+void PlanSindragosa(Player& player, Player& owner, BotTalentBuild const& build, Creature& boss, EncounterPlan& plan)
+{
+    constexpr uint32 Beacon = 70126, IceTomb = 36980, FrostBomb = 37186, FrostBombVisual = 70022;
+    constexpr uint32 BlisteringCold = 70123, Instability = 69766, UnchainedMagic = 69762;
+    constexpr uint32 PermeatingChill = 70109, ChilledToTheBone = 70106, MysticBuffet = 70127;
+    bool const air = boss.HasUnitMovementFlag(MOVEMENTFLAG_DISABLE_GRAVITY) || boss.IsFlying();
+    bool const last = boss.GetHealthPct() <= 35.0f;
+    auto const tombs = RaidCreatures(player, { IceTomb });
+    AddHazards(player, plan, { 38223 }, 6.0f);
+
+    if (IsCastingEncounterSpell(boss, BlisteringCold))
+        AddCircle(plan.Hazards, boss, 26.0f, boss.GetGUID());
+
+    if (HasEncounterAura(player, Beacon))
+    {
+        PlanRaidSpread(player, owner, boss, 12.0f, true, plan);
+        WaitForMechanic(plan);
+        return;
+    }
+
+    VisitHealingParty(player, owner, [&](Player const& ally)
+    {
+        if (&ally != &player && HasEncounterAura(ally, Beacon))
+            AddCircle(plan.Hazards, ally, 11.0f);
+    });
+
+    if (air)
+    {
+        Creature* bomb = nullptr;
+        float nearest = CombatAssistRange;
+        for (Creature* candidate : RaidCreatures(player, { FrostBomb }))
+        {
+            float const distance = player.GetExactDist(*candidate);
+            if (HasEncounterAura(*candidate, FrostBombVisual) && distance < nearest)
+            {
+                nearest = distance;
+                bomb = candidate;
+            }
+        }
+
+        if (bomb && BehindTomb(player, *bomb, tombs, plan))
+            return;
+
+        if (build.Role != BotRole::Healer)
+            WaitForMechanic(plan); // Preserve air-phase cover for the next Frost Bomb.
+
+        return;
+    }
+
+    bool const tank = build.Role == BotRole::Tank;
+    uint8 const instability = EncounterStacks(player, Instability);
+    if (HasEncounterAura(player, UnchainedMagic) && instability >= (player.GetMap()->IsHeroic() ? 3 : 5))
+    {
+        if (player.GetMap()->IsHeroic())
+            Ulduar::FleeRaid(player, owner, build, plan, 20.0f);
+
+        WaitForMechanic(plan);
+        return;
+    }
+
+    if (last && EncounterStacks(player, MysticBuffet) >= (tank ? 4 : 5) && boss.GetVictim() != &player &&
+        BehindTomb(player, boss, tombs, plan))
+        return;
+
+    PlanEnemy(player, build, boss, plan);
+    if (tank)
+    {
+        if (last)
+            PlanRaidTankSwap(player, owner, boss, 4,
+                [](Player const& ally) { return EncounterStacks(ally, MysticBuffet); }, plan);
+
+        if (boss.GetVictim() == &player &&
+            (player.GetHealthPct() < 46.0f || IsCastingEncounterSpell(boss, last ? 73061 : 69649)))
+            PlanRaidTankDefensive(player, plan);
+    }
+    else if (build.Role == BotRole::Dps)
+    {
+        bool coverNeeded = false;
+        bool rescueUrgent = false;
+        if (last && tombs.size() == 1)
+            VisitHealingParty(player, owner, [&](Player const& ally)
+            {
+                coverNeeded |= boss.GetVictim() != &ally && EncounterStacks(ally, MysticBuffet) >= 4;
+                rescueUrgent |= ally.GetHealthPct() < 30.0f && HasEncounterAura(ally, 69700);
+            });
+
+        if (!coverNeeded || rescueUrgent)
+            for (Creature* tomb : tombs)
+                if (CanAttack(player, *tomb))
+                {
+                    plan.Target = tomb;
+                    break;
+                }
+
+        if (IsMelee(build) && HasEncounterAura(boss, PermeatingChill) && EncounterStacks(player, ChilledToTheBone) >= 6)
+            WaitForMechanic(plan);
+    }
+
+    if (plan.Target == &boss && (!tank || boss.GetVictim() == &player))
+    {
+        PlanDragonGroundPosition(player, boss, plan, tank, IsMelee(build));
+        plan.ControlsPosition = true;
+    }
+}
+
+constexpr uint32 AllianceCannon = 36838, HordeCannon = 36839, BelowZero = 69705, Overheat = 69487;
+constexpr uint32 RocketPack = 49278, RocketUse = 68645, RocketUsable = 70348, Zafod = 37184;
+constexpr uint32 Sorcerer = 37116, BattleMage = 37117, Skybreaker = 37540, OrgrimsHammer = 37215;
+
+bool HordeShip(InstanceScript& instance)
+{
+    return instance.GetData(InstanceTeamData) == TEAM_HORDE;
+}
+
+Transport* RaidShip(Player& player, InstanceScript& instance)
+{
+    return player.GetMap()->GetTransport(instance.GetGuidData(Gunship));
+}
+
+bool PlanRocketPack(Player& player, Transport& ship, EncounterPlan& plan, BotCombatState& state)
+{
+    if (Item* pack = player.GetItemByEntry(RocketPack))
+    {
+        if (pack->IsEquipped())
+            return false;
+
+        Item* shirt = player.GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_BODY);
+        ObjectGuid const saved = shirt ? shirt->GetGUID() : ObjectGuid::Empty;
+        uint16 constexpr slot = (uint16(INVENTORY_SLOT_BAG_0) << 8) | EQUIPMENT_SLOT_BODY;
+        uint16 const packPosition = pack->GetPos();
+        player.SwapItem(packPosition, slot);
+        if (Item* equipped = player.GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_BODY);
+            equipped && equipped->GetEntry() == RocketPack)
+        {
+            state.IcecrownSavedShirt = saved;
+            WaitForMechanic(plan);
+            return true;
+        }
+
+        return false;
+    }
+
+    if (Creature* vendor = player.FindNearestCreature(Zafod, 48.0f); vendor && vendor->GetTransport() == &ship)
+    {
+        if (player.GetExactDist(*vendor) < 4.5f && player.IsWithinLOSInMap(vendor))
+        {
+            plan.GossipTarget = vendor;
+            WaitForMechanic(plan);
+            return true;
+        }
+
+        if (ApproachPoint(player, *vendor, plan))
+        {
+            WaitForMechanic(plan);
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void PlanDeckJump(Player& player, WorldObject& landing, EncounterPlan& plan)
+{
+    Item* pack = player.GetItemByEntry(RocketPack);
+    if (!pack || !pack->IsEquipped() || !player.HasAura(RocketUsable) || player.HasSpellCooldown(RocketUse) ||
+        player.IsFalling() || player.HasUnitState(UNIT_STATE_JUMPING))
+        return;
+
+    if (player.GetExactDist(landing) > 56.0f)
+    {
+        Position const origin = player.GetPosition();
+        Position edge = origin;
+        player.MovePositionToFirstCollision(edge, 7.0f, player.GetRelativeAngle(&landing));
+        if (origin.GetExactDist2d(edge) > 2.0f && std::abs(origin.GetPositionZ() - edge.GetPositionZ()) < 2.0f)
+        {
+            plan.MoveTo = edge;
+            WaitForMechanic(plan);
+        }
+
+        return;
+    }
+
+    plan.UseItem = pack;
+    plan.ItemTargets.emplace().SetDst(landing);
+    plan.CancelCast = true;
+}
+
+Creature* FindCannon(Player& player, Player& owner, Transport& ship, uint32 entry, EncounterPlan const& plan)
+{
+    auto cannons = RaidCreatures(player, { entry });
+    cannons.remove_if([&](Creature* cannon)
+    {
+        Vehicle* kit = cannon->GetVehicleKit();
+        return cannon->GetTransport() != &ship || !kit || !kit->HasEmptySeat(0) ||
+            HasEncounterAura(*cannon, BelowZero) || !cannon->HasNpcFlag(UNIT_NPC_FLAG_SPELLCLICK) ||
+            HazardClearance(*cannon, plan.Hazards) < 0.0f;
+    });
+    if (cannons.empty())
+        return nullptr;
+
+    std::vector<Player*> gunners;
+    VisitHealingParty(player, owner, [&](Player& ally)
+    {
+        if (ally.GetTransport() == &ship && IsManagedBot(ally) && !ally.GetVehicle() &&
+            (PartyRole(ally) & lfg::PLAYER_ROLE_DAMAGE))
+            gunners.push_back(&ally);
+    });
+
+    std::ranges::sort(gunners, {}, [](Player const* ally) { return ally->GetGUID().GetRawValue(); });
+    for (Player const* gunner : gunners)
+    {
+        auto assigned = cannons.end();
+        float best = 50.0f;
+        for (auto it = cannons.begin(); it != cannons.end(); ++it)
+        {
+            float const distance = gunner->GetExactDist(**it);
+            if (distance < best && gunner->IsWithinLOSInMap(*it))
+            {
+                best = distance;
+                assigned = it;
+            }
+        }
+
+        if (gunner == &player)
+            return assigned == cannons.end() ? nullptr : *assigned;
+
+        if (assigned != cannons.end())
+            cannons.erase(assigned);
+    }
+
+    return nullptr;
+}
+
+bool BoardingParty(Player& player, Player& owner, Transport& ship)
+{
+    std::vector<Player const*> boarders;
+    VisitHealingParty(player, owner, [&](Player const& ally)
+    {
+        if (ally.GetTransport() != &ship || ally.GetVehicle() || !IsManagedBot(ally))
+            return;
+
+        uint8 const role = PartyRole(ally);
+        if (role & (lfg::PLAYER_ROLE_DAMAGE | lfg::PLAYER_ROLE_TANK))
+            boarders.push_back(&ally);
+    });
+    std::ranges::sort(boarders, {}, [](Player const* ally)
+    {
+        return std::tuple(!(PartyRole(*ally) & lfg::PLAYER_ROLE_TANK), ally->GetGUID().GetRawValue());
+    });
+    size_t const limit = player.GetMap()->Is25ManRaid() ? 6 : 3;
+    auto const it = std::ranges::find(boarders, &player);
+    return it != boarders.end() && static_cast<size_t>(it - boarders.begin()) < limit;
+}
+
+void PlanGunship(Player& player, Player& owner, BotTalentBuild const& build, InstanceScript& instance,
+    EncounterPlan& plan, BotCombatState& state)
+{
+    Transport* own = RaidShip(player, instance);
+    Transport* enemy = player.GetMap()->GetTransport(instance.GetGuidData(EnemyShipData));
+    if (!own)
+        return;
+
+    EncounterState const progress = instance.GetBossState(Gunship);
+    Transport* deck = player.GetTransport();
+    if (!deck && progress != DONE && owner.GetTransport() == own && player.GetExactDist(owner) < 5.0f &&
+        player.IsWithinLOSInMap(&owner))
+    {
+        own->AddPassenger(&player, true);
+        return;
+    }
+
+    if (deck != own && (!enemy || deck != enemy))
+        return;
+
+    if (progress != IN_PROGRESS)
+    {
+        if ((progress == NOT_STARTED || progress == FAIL) && deck == own && build.Role != BotRole::Healer)
+            PlanRocketPack(player, *own, plan, state);
+        return;
+    }
+
+    if (!enemy)
+        return;
+
+    bool const horde = HordeShip(instance);
+    bool frozen = false;
+    Creature* friendlyLanding = nullptr;
+    for (Creature* cannon : RaidCreatures(player, { horde ? HordeCannon : AllianceCannon }))
+        if (cannon->GetTransport() == own)
+        {
+            frozen |= HasEncounterAura(*cannon, BelowZero);
+            if (!friendlyLanding || player.GetExactDistSq(*cannon) < player.GetExactDistSq(*friendlyLanding))
+                friendlyLanding = cannon;
+        }
+
+    Creature* mage = nullptr;
+    for (Creature* candidate : RaidCreatures(player, { horde ? Sorcerer : BattleMage }))
+    {
+        if (candidate->GetTransport() != enemy || !CanAttack(player, *candidate))
+            continue;
+
+        if (IsCastingEncounterSpell(*candidate, BelowZero))
+        {
+            mage = candidate;
+            break;
+        }
+
+        if (frozen && (!mage || player.GetExactDistSq(*candidate) < player.GetExactDistSq(*mage)))
+            mage = candidate;
+    }
+
+    if (deck == enemy)
+    {
+        constexpr uint32 Muradin = 36948, SaurfangCaptain = 36939;
+        if (mage && player.GetHealthPct() >= 34.0f)
+        {
+            if (build.Role == BotRole::Tank)
+            {
+                Creature* captain = player.FindNearestCreature(horde ? Muradin : SaurfangCaptain, 32.0f);
+                if (captain && captain->GetTransport() == enemy && CanAttack(player, *captain))
+                    PlanEnemy(player, build, *captain, plan);
+                else
+                    PlanEnemy(player, build, *mage, plan);
+            }
+            else
+                PlanEnemy(player, build, *mage, plan);
+
+            return;
+        }
+
+        if (friendlyLanding)
+            PlanDeckJump(player, *friendlyLanding, plan);
+
+        if (!plan.UseItem)
+            WaitForMechanic(plan);
+
+        return;
+    }
+
+    auto boarders = RaidAttackableAdds(player, { 36950, 36961, 36957, 36960 });
+    std::erase_if(boarders, [&](Unit const* add) { return add->GetTransport() != own; });
+    if (mage && BoardingParty(player, owner, *own))
+    {
+        if (PlanRocketPack(player, *own, plan, state))
+            return;
+
+        PlanDeckJump(player, *mage, plan);
+        if (plan.UseItem || plan.MoveTo)
+            return;
+    }
+
+    if (build.Role == BotRole::Dps && !mage && !frozen)
+        if (Creature* cannon = FindCannon(player, owner, *own, horde ? HordeCannon : AllianceCannon, plan);
+            cannon && PlanClick(player, *cannon, plan))
+            return;
+
+    SelectPriorityAdds(player, owner, build, nullptr, plan, boarders);
+    if (build.Role == BotRole::Dps && boarders.empty() && !IsMelee(build))
+    {
+        auto shooters = RaidAttackableAdds(player, { 36969, 36978, 36968, 36982 });
+        auto const shot = std::ranges::find_if(shooters, [&](Unit const* target)
+        {
+            return target->GetTransport() == enemy && player.IsWithinDistInMap(target, 38.0f) &&
+                player.IsWithinLOSInMap(target);
+        });
+        if (shot != shooters.end())
+        {
+            plan.Hold = false;
+            plan.Target = *shot;
+            plan.ControlsPosition = true;
+        }
+    }
+}
+
+bool UpdateCannon(Player& player, Creature& cannon, InstanceScript& instance, TimePoint now,
+    BotRaidVehicleState& state)
+{
+    if (instance.GetBossState(Gunship) != IN_PROGRESS || HasEncounterAura(cannon, BelowZero))
+    {
+        player.ExitVehicle();
+        return true;
+    }
+
+    if (now < state.NextUpdate || HasEncounterAura(cannon, Overheat))
+        return true;
+
+    state.NextUpdate = now + Milliseconds{ 400 };
+    bool const horde = cannon.GetEntry() == HordeCannon;
+    Transport* enemy = player.GetMap()->GetTransport(instance.GetGuidData(EnemyShipData));
+    Creature* target = nullptr;
+    for (Creature* candidate : RaidCreatures(player, { horde ? Skybreaker : OrgrimsHammer }))
+        if (candidate->GetTransport() == enemy)
+        {
+            target = candidate;
+            break;
+        }
+
+    if (target)
+    {
+        if (cannon.GetPower(POWER_ENERGY) >= 82 &&
+            Ulduar::CastVehicle(cannon, horde ? 69401 : 70174, *target, true))
+            return true;
+
+        Ulduar::CastVehicle(cannon, horde ? 70172 : 69399, *target, true);
+    }
+
+    return true;
+}
+
+bool UpdateVehicle(Player& player, BotRaidVehicleState& state, TimePoint now)
+{
+    Creature* mount = player.GetVehicleCreatureBase();
+    InstanceScript* instance = player.GetInstanceScript();
+    if (!mount || !instance)
+    {
+        state = {};
+        return false;
+    }
+
+    uint32 const entry = mount->GetEntry();
+    if (entry != AllianceCannon && entry != HordeCannon && entry != Abomination10 && entry != Abomination25)
+        return false;
+
+    if (state.Seat != mount->GetGUID())
+    {
+        state = {};
+        state.Seat = mount->GetGUID();
+        player.AttackStop();
+        StopCombatPet(player);
+    }
+
+    if (entry == AllianceCannon || entry == HordeCannon)
+        return UpdateCannon(player, *mount, *instance, now, state);
+
+    if (now < state.NextUpdate)
+        return true;
+
+    state.NextUpdate = now + Milliseconds{ 300 };
+    return UpdateAbomination(player, *mount, *instance, state);
+}
+
+bool FinishDeckJump(Player& player, BotCombatState& state, TimePoint now)
+{
+    if (!state.IcecrownLandingShip)
+        return false;
+
+    if (now < state.IcecrownLandingUntil && !player.movespline->Finalized())
+        return true;
+
+    ObjectGuid const ship = std::exchange(state.IcecrownLandingShip, ObjectGuid::Empty);
+    Transport* landing = player.GetMap()->GetTransport(ship);
+    if (!landing || landing == player.GetTransport() || now >= state.IcecrownLandingUntil)
+        return false;
+
+    float x, y, z, orientation;
+    state.IcecrownLandingOffset.GetPosition(x, y, z, orientation);
+    landing->CalculatePassengerPosition(x, y, z, &orientation);
+    // Real clients report the new transport on landing. A server-driven bot has no such packet.
+    if (player.GetExactDist(x, y, z) <= 7.0f)
+        landing->AddPassenger(&player, true);
+
+    return false;
+}
+
+void Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceScript& instance,
+    EncounterPlan& plan, BotCombatState& state, TimePoint now)
+{
+    if (FinishDeckJump(player, state, now))
+    {
+        plan.Hazards.clear();
+        WaitForMechanic(plan);
+        return;
+    }
+
+    if (InDream(player))
+    {
+        PlanDream(player, plan);
+        return;
+    }
+
+    if (instance.GetBossState(Gunship) == DONE && state.IcecrownSavedShirt && !player.IsInCombat())
+    {
+        if (Item* shirt = player.GetItemByGuid(state.IcecrownSavedShirt))
+        {
+            Item* equipped = player.GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_BODY);
+            if (!equipped || equipped->GetEntry() == RocketPack)
+                player.SwapItem(shirt->GetPos(), (uint16(INVENTORY_SLOT_BAG_0) << 8) | EQUIPMENT_SLOT_BODY);
+        }
+
+        state.IcecrownSavedShirt.Clear();
+    }
+
+    if (instance.GetBossState(Gunship) == IN_PROGRESS ||
+        (owner.GetTransport() && owner.GetTransport() == RaidShip(player, instance)) ||
+        (player.GetTransport() && player.GetTransport() == RaidShip(player, instance)))
+    {
+        PlanGunship(player, owner, build, instance, plan, state);
+        if (instance.GetBossState(Gunship) == IN_PROGRESS || plan.Hold || plan.UseItem)
+            return;
+    }
+
+    if (instance.GetBossState(Council) == IN_PROGRESS)
+    {
+        PlanCouncil(player, owner, build, instance, plan);
+        return;
+    }
+
+    struct Strategy
+    {
+        uint32 Encounter;
+        void (*Apply)(Player&, Player&, BotTalentBuild const&, Creature&, EncounterPlan&);
+    };
+    static constexpr Strategy strategies[] =
+    {
+        { Marrowgar, PlanMarrowgar },
+        { Deathwhisper, PlanDeathwhisper },
+        { Saurfang, PlanSaurfang },
+        { Festergut, PlanFestergut },
+        { Rotface, PlanRotface },
+        { Putricide, PlanProfessor },
+        { BloodQueen, PlanBloodQueen },
+        { Svalna, PlanSvalna },
+        { Valithria, PlanValithria },
+        { Sindragosa, PlanSindragosa },
+    };
+    for (Strategy const& strategy : strategies)
+        if (instance.GetBossState(strategy.Encounter) == IN_PROGRESS)
+            if (Creature* boss = instance.GetCreature(strategy.Encounter); boss && boss->IsAlive() &&
+                player.IsWithinDistInMap(boss, CombatAssistRange))
+            {
+                strategy.Apply(player, owner, build, *boss, plan);
+                return;
+            }
+}
+}
+
 }
 
 bool HasEncounterPhase(Player const& player)
 {
-    return IsInObsidianTwilight(player) || Ulduar::InAlgalonPhase(player) || Ulduar::Yogg::InIllusion(player);
+    return IsInObsidianTwilight(player) || Ulduar::InAlgalonPhase(player) || Ulduar::Yogg::InIllusion(player) ||
+        Icecrown::InDream(player);
 }
 
 bool UpdateEncounterVehicle(Player& player, Player& owner, BotTalentBuild const& build, BotCombatState& state,
     TimePoint now)
 {
+    if (player.GetMapId() == MAP_ICECROWN_CITADEL)
+        return Icecrown::UpdateVehicle(player, state.IcecrownVehicle, now);
+
     if (player.GetMapId() == MAP_ULDUAR)
         return Ulduar::Yogg::UpdateConstricted(player) ||
             Ulduar::UpdateVehicle(player, owner, build, state.UlduarVehicle, now);
@@ -9340,6 +10874,9 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
     if (instance && player.GetMapId() == MAP_ULDUAR)
         Ulduar::Plan(player, owner, build, *instance, plan, state, now);
 
+    if (instance && player.GetMapId() == MAP_ICECROWN_CITADEL)
+        Icecrown::Plan(player, owner, build, *instance, plan, state, now);
+
     if (!plan.Target && !plan.Hold && build.Role == BotRole::Tank && player.GetMap()->IsDungeon())
     {
         plan.Target = FindTankTarget(player, owner, true);
@@ -9368,6 +10905,13 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
     if (!moved && plan.HoldTaunt)
         TauntAssignedTarget(player, *plan.HoldTaunt);
 
+    if (!moved && plan.GossipTarget && plan.GossipTarget->IsAIEnabled && !player.IsImmobilizedState())
+    {
+        player.StopMoving();
+        plan.GossipTarget->AI()->sGossipSelect(&player, 0, 0);
+        return state.Encounter;
+    }
+
     if (!moved && plan.UseObject && !player.IsImmobilizedState())
     {
         player.InterruptNonMeleeSpells(false);
@@ -9389,7 +10933,15 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
     if (!state.Encounter.Pause && plan.UseItem && !player.IsNonMeleeSpellCast(false, false, true))
     {
         player.StopMoving();
-        player.CastItemUseSpell(plan.UseItem, SpellCastTargets{}, 0, 0);
+        if (plan.ItemTargets && plan.UseItem->GetEntry() == Icecrown::RocketPack)
+            if (SpellDestination const* landing = plan.ItemTargets->GetDst())
+            {
+                state.IcecrownLandingShip = landing->_transportGUID;
+                state.IcecrownLandingOffset = landing->_transportOffset;
+                state.IcecrownLandingUntil = now + Seconds{ 7 };
+            }
+
+        player.CastItemUseSpell(plan.UseItem, plan.ItemTargets.value_or(SpellCastTargets{}), 0, 0);
         state.Encounter.Pause = true;
         return state.Encounter;
     }
@@ -9408,7 +10960,9 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
             (plan.PrioritySpell && actionTarget && !player.IsNonMeleeSpellCast(false, false, true) &&
              (plan.PrioritySpell == OnyxiaTremorTotem
                 ? CastShamanTotem(player, SUMMON_SLOT_TOTEM_EARTH, OnyxiaTremorTotem)
-                : TryCombatSpell(player, *actionTarget, plan.PrioritySpell)));
+                : plan.EncounterGrantedSpell
+                    ? player.CastSpell(actionTarget, plan.PrioritySpell, false) == SPELL_CAST_OK
+                    : TryCombatSpell(player, *actionTarget, plan.PrioritySpell)));
     }
 
     return state.Encounter;
@@ -9451,7 +11005,10 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
     {
         state.NextPetCommandCheck = now + Seconds{1};
         Unit* petTarget = healingPriest ? SelectDamageTarget(player, owner) : target;
-        if (petTarget && DirectCasterPet(player, *petTarget))
+        if (petTarget && player.GetMapId() == MAP_ICECROWN_CITADEL &&
+            (petTarget->GetEntry() == Icecrown::BloodBeast || petTarget->GetEntry() == Icecrown::DarkNucleus))
+            StopCombatPet(player);
+        else if (petTarget && DirectCasterPet(player, *petTarget))
             return;
     }
 
