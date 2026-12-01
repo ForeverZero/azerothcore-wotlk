@@ -66,6 +66,10 @@ The defaults are 1.0 at levels 1–79 and 1.5 at level 80 and above. For example
 The previous endpoint keys `PlayerBots.DamageMultiplier.Level1` and `PlayerBots.DamageMultiplier.Level80` have been
 replaced by `PlayerBots.DamageMultiplier.Level.1` and `PlayerBots.DamageMultiplier.Level.80`.
 
+`PlayerBots.Healer.ManaCostMultiplier` scales the calculated mana cost of spells cast by healer bots.
+The default is 0.5. A value of 1.0 restores normal costs, and 0.0 makes these casts free. Reload the configuration
+to apply changes. The bot's assigned role controls this setting, including after `.pb role set`.
+
 Protection paladins prioritize enemies attacking nearby healers or low-health allies. They use single-target or
 group taunts to recover enemies, and reposition held targets away from the summoner when there is room. They
 maintain Righteous Fury and the best learned tanking seal, use defensive cooldowns at low health, and use learned

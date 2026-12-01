@@ -160,16 +160,22 @@ std::unordered_map<ObjectGuid, PartyBots> BotsByOwner;
 std::unordered_map<ObjectGuid, LfgPremade> LfgPremades;
 std::vector<std::unique_ptr<WorldSession>> PendingLogout;
 std::shared_mutex RegisteredBotSessionsMutex;
-std::unordered_set<WorldSession const*> RegisteredBotSessions;
+std::unordered_map<WorldSession const*, BotRole> RegisteredBotSessions;
 
-bool IsRegisteredBot(Player const& player)
+std::optional<BotRole> RegisteredBotRole(Player const& player)
 {
     WorldSession const* session = player.GetSession();
     if (!session || !session->IsTransient() || session->GetPlayer() != &player)
-        return false;
+        return std::nullopt;
 
     std::shared_lock lock(RegisteredBotSessionsMutex);
-    return RegisteredBotSessions.contains(session);
+    auto const it = RegisteredBotSessions.find(session);
+    return it == RegisteredBotSessions.end() ? std::nullopt : std::optional{it->second};
+}
+
+bool IsRegisteredBot(Player const& player)
+{
+    return RegisteredBotRole(player).has_value();
 }
 
 PlayerBot* FindOwnedBot(ObjectGuid ownerGuid, ObjectGuid botGuid)
@@ -463,7 +469,7 @@ bool AddBot(ChatHandler& handler, ClassName const* requestedClass, BotRole role)
     party.Members.emplace_back(std::move(session), *build);
     {
         std::unique_lock lock(RegisteredBotSessionsMutex);
-        RegisteredBotSessions.insert(party.Members.back().Session.get());
+        RegisteredBotSessions.emplace(party.Members.back().Session.get(), build->Role);
     }
     group->BroadcastGroupUpdate();
     handler.PSendSysMessage("PlayerBots: {} ({} {}) joined your group.", name, build->Name, className->English);
@@ -1585,28 +1591,39 @@ struct BotDamageSettings
 
 BotDamageSettings BotDamageScale;
 
-float ReadBotDamageMultiplier(uint32 level)
+constexpr float DefaultHealerManaCostMultiplier = 0.5f;
+std::atomic<float> HealerManaCostMultiplier{DefaultHealerManaCostMultiplier};
+
+float ReadBotMultiplier(std::string const& key, float fallback, float minimum)
 {
-    std::string const key = "PlayerBots.DamageMultiplier.Level." + std::to_string(level);
-    float const fallback = DefaultBotDamageMultiplier(level);
     std::string const raw = sConfigMgr->GetOption<std::string>(key, {}, false);
     if (raw.empty())
         return fallback;
 
     auto const value = Acore::StringTo<float>(raw);
-    if (value && std::isfinite(*value) && *value >= 1.0f && *value <= 10.0f)
+    if (value && std::isfinite(*value) && *value >= minimum && *value <= 10.0f)
         return *value;
 
-    LOG_ERROR("module.playerbots", "{} must be between 1 and 10. Using {}.", key, fallback);
+    LOG_ERROR("module.playerbots", "{} must be between {} and 10. Using {}.", key, minimum, fallback);
     return fallback;
 }
 
-class PlayerBotsDamage final : public UnitScript
+class PlayerBotsCombatModifiers final : public UnitScript
 {
 public:
-    PlayerBotsDamage() : UnitScript("PlayerBotsDamage", true,
+    PlayerBotsCombatModifiers() : UnitScript("PlayerBotsCombatModifiers", true,
         { UNITHOOK_MODIFY_MELEE_DAMAGE, UNITHOOK_MODIFY_SPELL_DAMAGE_TAKEN,
-          UNITHOOK_MODIFY_PERIODIC_DAMAGE_AURAS_TICK }) { }
+          UNITHOOK_MODIFY_PERIODIC_DAMAGE_AURAS_TICK, UNITHOOK_MODIFY_SPELL_MANA_COST }) { }
+
+    void ModifySpellManaCost(Player const& caster, SpellInfo const&, int32& cost) override
+    {
+        float const multiplier = HealerManaCostMultiplier.load(std::memory_order_relaxed);
+        if (multiplier == 1.0f || RegisteredBotRole(caster) != BotRole::Healer)
+            return;
+
+        double const scaled = std::round(cost * double(multiplier));
+        cost = static_cast<int32>(std::min(scaled, double(std::numeric_limits<int32>::max())));
+    }
 
     void ModifyMeleeDamage(Unit* target, Unit* attacker, uint32& damage) override
     {
@@ -1663,7 +1680,14 @@ public:
     void OnAfterConfigLoad(bool) override
     {
         for (uint32 level = 1; level <= MaxBotDamageLevel; ++level)
-            BotDamageScale.Multipliers[level - 1].store(ReadBotDamageMultiplier(level), std::memory_order_relaxed);
+        {
+            std::string const key = "PlayerBots.DamageMultiplier.Level." + std::to_string(level);
+            float const multiplier = ReadBotMultiplier(key, DefaultBotDamageMultiplier(level), 1.0f);
+            BotDamageScale.Multipliers[level - 1].store(multiplier, std::memory_order_relaxed);
+        }
+
+        HealerManaCostMultiplier.store(ReadBotMultiplier("PlayerBots.Healer.ManaCostMultiplier",
+            DefaultHealerManaCostMultiplier, 0.0f), std::memory_order_relaxed);
     }
 
     // Group hooks can run while the group is unlinking members or being deleted.
@@ -1878,6 +1902,11 @@ private:
         }
 
         bot->Build = build;
+        {
+            std::unique_lock lock(RegisteredBotSessionsMutex);
+            if (auto it = RegisteredBotSessions.find(bot->Session.get()); it != RegisteredBotSessions.end())
+                it->second = build->Role;
+        }
         RenameBot(*player, name);
         if (Group* group = player->GetGroup())
             group->SetLfgRoles(botGuid, GetLfgRole(*role));
@@ -1971,6 +2000,6 @@ void Addmod_playerbotsScripts()
     new PlayerBotsCommands();
     new PlayerBotsOwnerEvents();
     new PlayerBotsGroupEvents();
-    new PlayerBotsDamage();
+    new PlayerBotsCombatModifiers();
     new PlayerBotsWorldEvents();
 }

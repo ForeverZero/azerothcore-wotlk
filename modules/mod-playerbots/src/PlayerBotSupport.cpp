@@ -3820,35 +3820,61 @@ Player const* GormokTank(Player const& player, Player const& owner, Unit const& 
     return holding != tanks.end() && ImpaleStacks(**holding) <= ImpaleStacks(**best) ? *holding : *best;
 }
 
-void PlanToxinCleanse(Player& player, EncounterPlan& plan)
+bool PlanToxinCleanse(Player& player, Player& owner, EncounterPlan& plan)
 {
     bool const toxin = HasEncounterAura(player, ParalyticToxin);
     bool const bile = HasEncounterAura(player, BurningBile);
-    Group const* group = player.GetGroup();
-    if ((!toxin && !bile) || !group)
-        return;
+    if (!toxin && !bile)
+        return false;
 
-    Player* nearest = nullptr;
-    float distance = 45.0f;
-    for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
-        if (Player* member = ref->GetSource(); member && member != &player && member->IsAlive() &&
-            player.IsWithinDistInMap(member, distance) &&
-            HasEncounterAura(*member, toxin ? BurningBile : ParalyticToxin))
-        {
-            nearest = member;
-            distance = player.GetExactDist(member->GetPosition());
-        }
+    // The bile's periodic pulse removes the toxin within 10 yards. Keep a margin for moving targets.
+    constexpr float rendezvousRange = 7.0f;
+    Player* partner = nullptr;
+    auto score = [&](Player const& member)
+    {
+        float const distance = player.GetExactDist(member);
+        return std::tuple(distance > rendezvousRange, bile && !member.IsImmobilizedState(), distance,
+            member.GetGUID().GetRawValue());
+    };
+    VisitHealingParty(player, owner, [&](Player& member)
+    {
+        if (&member != &player && HasEncounterAura(member, toxin ? BurningBile : ParalyticToxin) &&
+            (!partner || score(member) < score(*partner)))
+            partner = &member;
+    });
 
-    if (!nearest)
-        return;
+    if ((!partner && !(toxin && bile)) || (toxin && !bile && player.IsImmobilizedState()))
+        return false;
 
     plan.Hold = true;
-    if (distance > 6.0f)
+    if ((toxin && bile) || player.GetExactDist(*partner) <= rendezvousRange)
     {
-        Position destination = nearest->GetPosition();
-        nearest->MovePosition(destination, 3.0f, nearest->GetRelativeAngle(&player));
-        plan.MoveTo = destination;
+        // Keep both players in range until the native bile pulse clears the toxin.
+        MotionMaster* motion = player.GetMotionMaster();
+        if (motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == POINT_MOTION_TYPE)
+        {
+            motion->MovementExpiredOnSlot(MOTION_SLOT_ACTIVE);
+            player.StopMoving();
+        }
+        return true;
     }
+
+    float const bearing = player.GetRelativeAngle(partner);
+    float const distance = player.GetExactDist2d(partner);
+    float const step = std::clamp(distance - 3.0f, 3.0f, 24.0f);
+    float closest = distance;
+    for (float turn : { 0.0f, 0.45f, -0.45f, 0.9f, -0.9f })
+    {
+        Position point = player.GetPosition();
+        player.MovePositionToFirstCollision(point, step, bearing + turn);
+        float const remaining = point.GetExactDist2d(partner);
+        if (remaining + 0.5f < closest && HazardClearance(point, plan.Hazards) >= 0.0f)
+        {
+            closest = remaining;
+            plan.MoveTo = point;
+        }
+    }
+    return true;
 }
 
 void PlanNorthrendBeasts(Player& player, Player& owner, BotTalentBuild const& build, EncounterPlan& plan)
@@ -3915,10 +3941,13 @@ void PlanNorthrendBeasts(Player& player, Player& owner, BotTalentBuild const& bu
                 center.GetPositionZ());
             plan.Hazards.push_back({ start, end, 13.0f });
         }
+        PlanToxinCleanse(player, owner, plan);
         return;
     }
 
-    PlanToxinCleanse(player, plan);
+    if (PlanToxinCleanse(player, owner, plan))
+        return;
+
     auto active = [&](uint32 data) -> Unit*
     {
         Creature* boss = instance->GetCreature(data);
@@ -4108,10 +4137,77 @@ void PlanFlee(Player& player, Position const& danger, EncounterPlan& plan)
         plan.MoveTo = destination;
 }
 
+void PlanMistressKiss(Player& player, Player& owner, BotTalentBuild const& build, Creature& boss,
+    EncounterPlan& plan)
+{
+    // The first spell with a cast time triggers the Kiss and locks its school.
+    uint32 decoy = 0;
+    switch (player.getClass())
+    {
+        case CLASS_PRIEST: decoy = build.Role == BotRole::Healer ? MindBlast : 585; break; // Smite.
+        case CLASS_SHAMAN: decoy = LavaBurst; break;
+        case CLASS_MAGE: decoy = build.PrimaryTree == 1 ? 116 : 133; break; // Frostbolt or Fireball.
+        case CLASS_WARLOCK: decoy = 5676; break; // Searing Pain.
+        case CLASS_DRUID:
+            if (build.Role != BotRole::Healer)
+                decoy = 2912; // Starfire.
+            break;
+        default: break;
+    }
+
+    plan.Hold = true;
+    if (Spell const* cast = player.GetCurrentSpell(CURRENT_GENERIC_SPELL);
+        decoy && cast && sSpellMgr->GetFirstSpellInChain(cast->GetSpellInfo()->Id) == decoy)
+    {
+        plan.PreserveChannel = true;
+        return;
+    }
+
+    plan.CancelCast = true;
+    if (build.Role == BotRole::Healer)
+    {
+        Unit* ally = plan.Target ? plan.Target : SelectHealingTarget(player, owner);
+        if (ally)
+        {
+            uint32 instant = 0;
+            switch (player.getClass())
+            {
+                case CLASS_PALADIN: instant = HolyShock; break;
+                case CLASS_PRIEST:
+                    instant = ally->HasAura(WeakenedSoul) ? Renew : PowerWordShield;
+                    break;
+                case CLASS_DRUID:
+                    instant = ally->GetAuraOfRankedSpell(Rejuvenation) || ally->GetAuraOfRankedSpell(Regrowth)
+                        ? Swiftmend : Rejuvenation;
+                    break;
+                case CLASS_SHAMAN: instant = Riptide; break;
+                default: break;
+            }
+
+            if (instant && ReadySpell(player, instant) && !ally->GetAuraOfRankedSpell(instant))
+            {
+                plan.PrioritySpell = instant;
+                plan.ActionTarget = ally;
+                plan.UrgentAction = true;
+                return;
+            }
+        }
+    }
+
+    SpellInfo const* spell = decoy ? ReadySpell(player, decoy) : nullptr;
+    if (spell && spell->CheckShapeshift(player.GetShapeshiftForm()) == SPELL_CAST_OK)
+    {
+        plan.PrioritySpell = decoy;
+        plan.ActionTarget = &boss;
+        plan.UrgentAction = true;
+    }
+}
+
 void PlanJaraxxus(Player& player, Player& owner, BotTalentBuild const& build, EncounterPlan& plan)
 {
     constexpr uint32 InfernalVolcano = 34813, NetherPortal = 34825, MistressOfPain = 34826, FelflameInfernal = 34815;
     constexpr uint32 LegionFlame = 66197, LegionFlameTrail = 34784, IncinerateFlesh = 66237, NetherPower = 66228;
+    constexpr uint32 MistressKiss = 66334;
     Creature* boss = player.GetInstanceScript()->GetCreature(JaraxxusData);
     if (!boss || !boss->IsAlive())
         return;
@@ -4155,7 +4251,8 @@ void PlanJaraxxus(Player& player, Player& owner, BotTalentBuild const& build, En
     if (IsCastingEncounterSpell(*boss, 66532))
         plan.InterruptTargets.push_back(boss);
 
-    if (HasEncounterAura(*boss, NetherPower))
+    bool const kissed = player.GetMap()->IsHeroic() && HasEncounterAura(player, MistressKiss);
+    if (HasEncounterAura(*boss, NetherPower) && !kissed)
     {
         switch (player.getClass())
         {
@@ -4176,7 +4273,9 @@ void PlanJaraxxus(Player& player, Player& owner, BotTalentBuild const& build, En
                 if (!plan.Target || ally.GetHealthPct() < plan.Target->GetHealthPct())
                     plan.Target = &ally;
         });
-        if (plan.Target)
+        if (kissed)
+            PlanMistressKiss(player, owner, build, *boss, plan);
+        else if (plan.Target)
         {
             plan.ActionTarget = plan.Target;
             switch (player.getClass())
@@ -4194,7 +4293,11 @@ void PlanJaraxxus(Player& player, Player& owner, BotTalentBuild const& build, En
     if (build.Role == BotRole::Tank)
         PlanRaidTanks(player, owner, plan, boss, std::move(adds));
     else
+    {
         plan.Target = spawner ? spawner : adds.empty() ? boss : adds.front();
+        if (kissed && GetCombatBehavior(build).Style == CombatStyle::Ranged && player.getClass() != CLASS_HUNTER)
+            PlanMistressKiss(player, owner, build, *boss, plan);
+    }
 }
 
 bool IsEncounterCrowdControlled(Unit const& champion)
@@ -4790,12 +4893,16 @@ void PlanTwinValkyr(Player& player, Player& owner, BotTalentBuild const& build, 
     bool const darkVortex = IsCastingEncounterSpell(*dark, 66058);
     bool const lightColor = HasEncounterAura(player, LightEssence);
     bool const darkColor = HasEncounterAura(player, DarkEssence);
-    bool const lightPact = IsCastingEncounterSpell(*light, 65876) || HasEncounterAura(*light, 65858);
-    bool const darkPact = IsCastingEncounterSpell(*dark, 65875) || HasEncounterAura(*dark, 65874);
-    if (lightPact && !HasEncounterAura(*light, 65858))
+    bool const lightShield = HasEncounterAura(*light, 65858);
+    bool const darkShield = HasEncounterAura(*dark, 65874);
+    bool const lightPact = IsCastingEncounterSpell(*light, 65876) || lightShield;
+    bool const darkPact = IsCastingEncounterSpell(*dark, 65875) || darkShield;
+    if (lightPact && !lightShield)
         plan.InterruptTargets.push_back(light);
-    else if (darkPact && !HasEncounterAura(*dark, 65874))
+    else if (darkPact && !darkShield)
         plan.InterruptTargets.push_back(dark);
+
+    plan.PrioritizeInterrupts = true;
 
     if (build.Role == BotRole::Tank)
         PlanRaidTanks(player, owner, plan, light, { dark });
@@ -4809,6 +4916,8 @@ void PlanTwinValkyr(Player& player, Player& owner, BotTalentBuild const& build, 
         desired = LightEssence;
     else if (HasEncounterAura(player, DarkTouch))
         desired = DarkEssence;
+    else if (player.GetMap()->IsHeroic() && build.Role == BotRole::Dps && (lightShield || darkShield))
+        desired = lightShield ? DarkEssence : LightEssence;
     else if (!lightColor && !darkColor)
         desired = plan.Target == dark ? LightEssence : DarkEssence;
 
@@ -5101,6 +5210,7 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
         return;
     }
 
+    plan.PrioritizeInterrupts = player.GetMap()->IsHeroic();
     bool const underground = spike || HasEncounterAura(*boss, Submerge);
     bool const exposed = CanAttack(player, *boss);
     bool const swarm = HasEncounterAura(*boss, Swarm) || HasEncounterAura(player, Swarm) ||

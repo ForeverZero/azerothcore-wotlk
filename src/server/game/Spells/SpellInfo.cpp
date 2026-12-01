@@ -2931,9 +2931,11 @@ int32 SpellInfo::CalcPowerCost(WorldObject const* caster, SpellSchoolMask school
 
     // PCT mod from user auras by school
     powerCost = int32(powerCost * (1.0f + unitCaster->GetFloatValue(static_cast<uint16>(UNIT_FIELD_POWER_COST_MULTIPLIER) + school)));
-    if (powerCost < 0)
-        powerCost = 0;
-    return powerCost;
+    if (PowerType == POWER_MANA && powerCost > 0)
+        if (Player const* player = unitCaster->ToPlayer())
+            sScriptMgr->ModifySpellManaCost(*player, *this, powerCost);
+
+    return std::max(powerCost, 0);
 }
 
 bool SpellInfo::IsRanked() const
