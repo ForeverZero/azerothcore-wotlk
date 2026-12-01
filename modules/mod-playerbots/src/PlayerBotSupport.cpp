@@ -4735,7 +4735,10 @@ void PlanArchavon(Player& player, Player& owner, BotTalentBuild const& build, Cr
     });
 
     if (build.Role == BotRole::Tank)
-        PlanVaultTankSwap(player, owner, boss, 1, grabbed, plan);
+        PlanVaultTankSwap(player, owner, boss, 1, [&](Player const& tank) -> uint8
+        {
+            return static_cast<uint8>(grabbed(tank));
+        }, plan);
     else if (marked || GetCombatBehavior(build).Style != CombatStyle::Melee)
         PlanVaultSpread(player, owner, boss, 6.0f, marked, plan);
 }
