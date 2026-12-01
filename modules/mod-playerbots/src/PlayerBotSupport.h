@@ -56,6 +56,8 @@ struct BotCombatState
     BotOnyxiaState Onyxia;
     BotEyeVehicleState EyeVehicle;
     BotUlduarVehicleState UlduarVehicle;
+    std::optional<Position> UlduarVezaxCrash;
+    TimePoint UlduarVezaxCrashUntil{};
 };
 
 bool BuffNearbyParty(Player& caster);
@@ -69,6 +71,7 @@ void RestockReincarnation(Player& player);
 bool PrepareSoulstone(Player& player);
 bool IsManagedBot(Player const& player);
 bool IsInObsidianTwilight(Player const& player);
+bool HasEncounterPhase(Player const& player);
 ObjectGuid SelectCombatTarget(Player& player, Player& owner, BotTalentBuild const& build);
 BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBuild const& build,
     BotCombatState& state, TimePoint now);

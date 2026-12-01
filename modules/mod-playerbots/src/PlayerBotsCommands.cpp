@@ -886,7 +886,7 @@ void UpdateFollow(PlayerBot& bot, Player& player, Player& owner, TimePoint now)
     Map& ownerMap = *owner.GetMap();
     if (player.GetPhaseMask() != owner.GetPhaseMask() &&
         (!player.IsInMap(&owner) ||
-         (!PlayerBots::IsInObsidianTwilight(player) && !PlayerBots::IsInObsidianTwilight(owner))))
+         (!PlayerBots::HasEncounterPhase(player) && !PlayerBots::HasEncounterPhase(owner))))
         player.SetPhaseMask(owner.GetPhaseMask(), true);
 
     if (player.GetMap() != &ownerMap)
@@ -1150,8 +1150,8 @@ void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now
         return;
     }
 
-    bool const compatiblePhase = player.InSamePhase(owner) || PlayerBots::IsInObsidianTwilight(player) ||
-        PlayerBots::IsInObsidianTwilight(*owner);
+    bool const compatiblePhase = player.InSamePhase(owner) || PlayerBots::HasEncounterPhase(player) ||
+        PlayerBots::HasEncounterPhase(*owner);
     if (player.IsInMap(owner) && compatiblePhase && !player.IsMounted() && !player.GetVehicle())
     {
         PlayerBots::BotEncounterDecision const encounter =
