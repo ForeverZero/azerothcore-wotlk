@@ -58,6 +58,13 @@ bool HasEncounterAura(Unit const& unit, uint32 first);
 
 constexpr uint32 ChampionAntiAoe = 68595;
 constexpr uint32 ChampionUnstableAffliction = 65812;
+constexpr uint32 AnubarakBurrower = 34607, AnubarakPermafrost = 66193;
+
+bool IsUnprotectedBurrower(Unit const& unit)
+{
+    return unit.GetEntry() == AnubarakBurrower && unit.GetMapId() == MAP_TRIAL_OF_THE_CRUSADER &&
+        !unit.HasAura(sSpellMgr->GetSpellIdForDifficulty(AnubarakPermafrost, &unit));
+}
 
 bool HasLichKingPlague(Unit const& unit)
 {
@@ -504,6 +511,7 @@ bool SafeDamageArea(Player const& player, Player const& owner, Unit const& cente
 
         // The champions' area-damage reduction makes these rotations waste their burst and break control.
         if (!IsFightingParty(player, owner, *enemy) || enemy->HasBreakableByDamageCrowdControlAura() ||
+            IsUnprotectedBurrower(*enemy) ||
             (player.GetMapId() == MAP_TRIAL_OF_THE_CRUSADER && enemy->HasAura(ChampionAntiAoe)))
             return true;
 
@@ -634,10 +642,11 @@ Unit* SelectDamageTarget(Player& player, Player& owner)
 {
     if (Player const* tank = FindPartyTank(player))
         if (Unit* target = tank->GetVictim(); target && player.IsWithinDistInMap(target, CombatAssistRange) &&
-            target->IsInCombatWith(tank) && CanAttack(player, *target))
+            target->IsInCombatWith(tank) && CanAttack(player, *target) && !IsUnprotectedBurrower(*target))
             return target;
 
-    return SelectAssistTarget(player, owner);
+    Unit* assist = SelectAssistTarget(player, owner);
+    return assist && !IsUnprotectedBurrower(*assist) ? assist : nullptr;
 }
 
 bool UseRetributionAction(Player& player, Player& owner, Unit& target)
@@ -3510,6 +3519,7 @@ struct EncounterPlan
     Unit* ActionTarget = nullptr;
     Unit* ExtraTaunt = nullptr;
     Unit* HoldTaunt = nullptr;
+    bool TauntWhileMoving = false;
     std::vector<Unit*> InterruptTargets;
     bool Taunt = false;
     bool Hold = false;
@@ -3608,6 +3618,11 @@ void CollectHazards(Player& player, EncounterPlan& plan)
             SpellInfo const* spell = sSpellMgr->GetSpellInfo(ground->GetSpellId());
             if (!caster || !spell || caster->GetAffectingPlayer() || ground->GetRadius() <= 0.0f)
                 return;
+
+            if (player.GetMapId() == MAP_TRIAL_OF_THE_CRUSADER &&
+                (spell->Id == AnubarakPermafrost ||
+                 spell->Id == sSpellMgr->GetSpellIdForDifficulty(AnubarakPermafrost, caster)))
+                return; // Permafrost is required for the burrowers and pursuing spikes.
 
             bool const heatedGround = caster->GetEntry() == OnyxiaEntry && spell->Id >= OnyxiaHeatedGroundFirst &&
                 spell->Id <= OnyxiaHeatedGroundLast && player.IsValidAttackTarget(caster);
@@ -4821,39 +4836,192 @@ void PlanTwinValkyr(Player& player, Player& owner, BotTalentBuild const& build, 
     }
 }
 
-void PlanAnubarak(Player& player, Player& owner, BotTalentBuild const& build, EncounterPlan& plan)
+namespace AnubarakStrategy
 {
-    constexpr uint32 Burrower = 34607, Scarab = 34605, FrostSphere = 34606, Spike = 34660;
-    constexpr uint32 Pursued = 67574, Permafrost = 66193, PenetratingCold = 66013, ShadowStrike = 66134;
+constexpr uint32 Scarab = 34605, FrostSphere = 34606, Spike = 34660;
+constexpr uint32 Pursued = 67574, FrostModel = 66185, Swarm = 66118;
+constexpr uint32 PenetratingCold = 66013, ShadowStrike = 66134;
+
+bool OnPermafrost(Unit const& burrower, std::vector<DynamicObject*> const& ice)
+{
+    return !IsUnprotectedBurrower(burrower) && std::ranges::any_of(ice, [&](DynamicObject const* patch)
+    {
+        return patch->GetExactDist(burrower) <= patch->GetRadius();
+    });
+}
+
+std::optional<Position> PullPosition(Player& tank, Unit const& burrower, std::vector<DynamicObject*> const& ice,
+    EncounterPlan const& plan)
+{
+    // Keep the current stop while the server applies the ground aura.
+    if (std::ranges::any_of(ice, [&](DynamicObject const* patch)
+        { return patch->GetExactDist(burrower) < patch->GetRadius() - 1.0f; }))
+        return std::nullopt;
+
+    float bestDistance = CombatAssistRange;
+    std::optional<Position> best;
+    for (DynamicObject const* patch : ice)
+    {
+        float const radius = patch->GetRadius();
+        // Stand on the far side so the burrower stops within the patch at its melee range.
+        float const offset = std::max(radius * 0.65f, burrower.GetMeleeRange(&tank) - radius * 0.5f);
+        float const bearing = burrower.GetAbsoluteAngle(patch);
+        for (float adjustment : { 0.0f, -0.35f, 0.35f })
+        {
+            float const x = patch->GetPositionX() + offset * std::cos(bearing + adjustment);
+            float const y = patch->GetPositionY() + offset * std::sin(bearing + adjustment);
+            float const z = tank.GetMapHeight(x, y, patch->GetPositionZ() + 3.0f);
+            Position const point(x, y, z);
+            if (std::abs(z - patch->GetPositionZ()) > 2.5f || HazardClearance(point, plan.Hazards) < 0.0f ||
+                !tank.IsWithinLOS(x, y, z))
+                continue;
+
+            float const distance = tank.GetExactDist(point) + std::abs(adjustment) * 3.0f;
+            if (distance < bestDistance)
+            {
+                bestDistance = distance;
+                best = point;
+            }
+        }
+    }
+
+    return best;
+}
+
+void PlanTanks(Player& player, Player& owner, Creature& boss, bool exposed, EncounterPlan& plan,
+    std::vector<Unit*> const& burrowers, std::vector<DynamicObject*> const& ice)
+{
+    auto tanks = EncounterTanks(player, player);
+    if (std::ranges::find(tanks, &player) == tanks.end())
+        tanks.push_back(&player);
+
+    if (exposed && boss.GetVictim() == &owner && &owner != &player && owner.HasTankSpec() &&
+        std::ranges::find(tanks, &owner) == tanks.end())
+        tanks.insert(tanks.begin(), &owner);
+
+    Player const* mainTank = nullptr;
+    if (exposed)
+    {
+        auto const current = std::ranges::find(tanks, boss.GetVictim());
+        mainTank = current != tanks.end() ? *current : tanks.front();
+    }
+
+    // Keep a separate tank on Anub'arak when the raid has someone available for the adds.
+    if (tanks.size() > 1 && mainTank)
+        std::erase(tanks, mainTank);
+
+    if (std::ranges::find(tanks, &player) == tanks.end())
+    {
+        plan.Target = &boss;
+        plan.Taunt = boss.GetVictim() != &player;
+        return;
+    }
+
+    Unit* loose = nullptr;
+    Unit* towing = nullptr;
+    Unit* ready = nullptr;
+    for (std::size_t i = 0; i < burrowers.size(); ++i)
+    {
+        Unit* burrower = burrowers[i];
+        Unit* victim = burrower->GetVictim();
+        if (victim == &player)
+        {
+            if (OnPermafrost(*burrower, ice))
+            {
+                if (!ready || burrower->GetHealthPct() < ready->GetHealthPct())
+                    ready = burrower;
+            }
+            else if (!towing || player.GetExactDist(*burrower) > player.GetExactDist(*towing))
+                towing = burrower;
+        }
+        else if (std::ranges::find(tanks, victim) == tanks.end() && tanks[i % tanks.size()] == &player &&
+            (!loose || player.GetExactDist(*burrower) < player.GetExactDist(*loose)))
+            loose = burrower;
+    }
+
+    if (loose && player.IsWithinDistInMap(loose, 28.0f) && player.IsWithinLOSInMap(loose))
+    {
+        plan.HoldTaunt = loose;
+        plan.TauntWhileMoving = true;
+    }
+
+    if (towing || loose)
+    {
+        plan.Hold = true;
+        if (towing)
+        {
+            if (auto point = PullPosition(player, *towing, ice, plan); point && player.GetExactDist(*point) > 1.0f)
+                plan.MoveTo = point;
+        }
+        else if (!plan.HoldTaunt)
+        {
+            Position point = player.GetPosition();
+            float const distance = std::clamp(player.GetExactDist2d(loose) - 22.0f, 3.0f, 20.0f);
+            player.MovePositionToFirstCollision(point, distance, player.GetRelativeAngle(loose));
+            plan.MoveTo = point;
+        }
+        return;
+    }
+
+    if (ready)
+    {
+        plan.Target = ready;
+        plan.ControlsPosition = true;
+    }
+    else if (mainTank == &player)
+    {
+        plan.Target = &boss;
+        plan.Taunt = boss.GetVictim() != &player;
+    }
+    else
+        plan.Hold = true;
+}
+
+void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterPlan& plan)
+{
     Creature* boss = player.GetInstanceScript()->GetCreature(AnubarakData);
     if (!boss || !boss->IsAlive())
         return;
 
-    std::vector<Unit*> adds;
-    std::vector<Creature*> ice;
+    std::vector<Unit*> burrowers;
+    std::vector<Unit*> scarabs;
+    std::vector<DynamicObject*> ice;
     Creature* sphere = nullptr;
     Creature* spike = nullptr;
-    for (Creature* creature : RaidCreatures(player, { Burrower, Scarab, FrostSphere, Spike }))
+    bool sphereFalling = false;
+    for (Creature* creature : RaidCreatures(player, { AnubarakBurrower, Scarab, FrostSphere, Spike }))
     {
         switch (creature->GetEntry())
         {
             case FrostSphere:
-                if (HasEncounterAura(*creature, Permafrost))
-                    ice.push_back(creature);
-                else if (CanAttack(player, *creature) && !sphere)
-                    sphere = creature;
+                // The sphere casts a persistent area spell once it lands. The area has its own object.
+                if (DynamicObject* patch =
+                    creature->GetDynObject(sSpellMgr->GetSpellIdForDifficulty(AnubarakPermafrost, creature)))
+                    ice.push_back(patch);
+                else if (CanAttack(player, *creature))
+                {
+                    if (!sphere || std::tuple(boss->GetExactDistSq(*creature), creature->GetGUID()) <
+                                   std::tuple(boss->GetExactDistSq(*sphere), sphere->GetGUID()))
+                        sphere = creature;
+                }
+                else if (creature->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE) && !creature->HasAura(FrostModel))
+                    sphereFalling = true;
                 break;
             case Spike:
                 spike = creature;
                 AddCircle(plan.Hazards, creature->GetPosition(), 6.0f);
                 break;
-            default:
+            case AnubarakBurrower:
                 if (CanAttack(player, *creature))
                 {
-                    adds.push_back(creature);
+                    burrowers.push_back(creature);
                     if (IsCastingEncounterSpell(*creature, ShadowStrike))
                         plan.InterruptTargets.push_back(creature);
                 }
+                break;
+            case Scarab:
+                if (CanAttack(player, *creature))
+                    scarabs.push_back(creature);
                 break;
         }
     }
@@ -4862,7 +5030,7 @@ void PlanAnubarak(Player& player, Player& owner, BotTalentBuild const& build, En
     {
         plan.Hold = true;
         float best = 100.0f;
-        for (Creature const* patch : ice)
+        for (DynamicObject const* patch : ice)
         {
             Position const& center = *patch;
             float const angle = spike->GetAbsoluteAngle(center);
@@ -4883,8 +5051,12 @@ void PlanAnubarak(Player& player, Player& owner, BotTalentBuild const& build, En
     }
 
     bool const exposed = CanAttack(player, *boss);
-    bool const swarm = HasEncounterAura(*boss, 66118) || HasEncounterAura(player, 66118) ||
+    bool const swarm = HasEncounterAura(*boss, Swarm) || HasEncounterAura(player, Swarm) ||
         (exposed && boss->GetHealthPct() < 30.0f);
+    if (Guardian* pet = player.GetGuardianPet(); pet && pet->GetVictim() &&
+        IsUnprotectedBurrower(*pet->GetVictim()))
+        StopCombatPet(player);
+
     if (build.Role == BotRole::Healer)
     {
         if (swarm)
@@ -4906,28 +5078,37 @@ void PlanAnubarak(Player& player, Player& owner, BotTalentBuild const& build, En
         return;
     }
 
-    std::ranges::sort(adds, {}, [](Unit const* add) { return std::tuple(add->GetEntry() != Burrower,
-        add->GetHealthPct(), add->GetGUID().GetRawValue()); });
     if (build.Role == BotRole::Tank)
     {
-        PlanRaidTanks(player, owner, plan, exposed ? boss : nullptr, adds);
-        if (plan.Target && plan.Target->GetEntry() == Burrower && plan.Target->GetVictim() == &player)
+        if (burrowers.empty())
+            PlanRaidTanks(player, owner, plan, exposed ? boss : nullptr, scarabs);
+        else
         {
-            auto const nearest = std::ranges::min_element(ice, {}, [&](Creature const* patch)
-            {
-                return player.GetExactDistSq(patch->GetPosition());
-            });
-            if (nearest != ice.end() && !(*nearest)->IsWithinDistInMap(plan.Target, 4.0f) &&
-                player.IsWithinLOSInMap(*nearest))
-                plan.MoveTo = (*nearest)->GetPosition();
+            std::ranges::sort(burrowers, {}, [](Unit const* add) { return add->GetGUID().GetRawValue(); });
+            PlanTanks(player, owner, *boss, exposed, plan, burrowers, ice);
         }
+        return;
     }
-    else if (!adds.empty() && (!exposed || !swarm || player.GetMap()->IsHeroic()))
-        plan.Target = adds.front();
-    else if (sphere && ice.size() < 2 && !swarm && GetCombatBehavior(build).Style == CombatStyle::Ranged)
+
+    Unit* ready = nullptr;
+    for (Unit* add : burrowers)
+        if (OnPermafrost(*add, ice) && (!ready || add->GetHealthPct() < ready->GetHealthPct()))
+            ready = add;
+
+    bool const ranged = GetCombatBehavior(build).Style == CombatStyle::Ranged;
+    if (ready)
+        plan.Target = ready;
+    else if (sphere && ranged && !sphereFalling && ice.empty() && !burrowers.empty())
         plan.Target = sphere;
-    else
-        plan.Target = exposed ? boss : nullptr;
+    else if (!scarabs.empty() && (!exposed || !swarm || player.GetMap()->IsHeroic()))
+        plan.Target = scarabs.front();
+    else if (sphere && ranged && !sphereFalling && ice.size() < 2 && !swarm)
+        plan.Target = sphere;
+    else if (exposed)
+        plan.Target = boss;
+    else if (!burrowers.empty())
+        plan.Hold = true;
+}
 }
 
 constexpr uint32 OnyxiaData = 0;
@@ -12003,7 +12184,7 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
         { Jaraxxus, PlanJaraxxus },
         { FactionChampions, Champions::Plan },
         { TwinValkyr, PlanTwinValkyr },
-        { Anubarak, PlanAnubarak },
+        { Anubarak, AnubarakStrategy::Plan },
     };
     InstanceScript* instance = player.GetInstanceScript();
     if (instance && player.GetMapId() == TrialOfTheCrusader)
@@ -12087,7 +12268,7 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
         player.SetOrientation(*plan.FaceDirection);
     }
 
-    if (!moved && plan.HoldTaunt)
+    if (plan.HoldTaunt && (!moved || plan.TauntWhileMoving))
         TauntAssignedTarget(player, *plan.HoldTaunt);
 
     if (!moved && plan.GossipTarget && plan.GossipTarget->IsAIEnabled && !player.IsImmobilizedState())
@@ -12159,6 +12340,14 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
         return;
 
     CombatBehavior const& behavior = GetCombatBehavior(build, duel);
+    if (behavior.Style != CombatStyle::Healing && IsUnprotectedBurrower(*target))
+    {
+        if (player.GetVictim() == target)
+            player.AttackStop();
+
+        return;
+    }
+
     bool const useClassPosition = behavior.Position &&
         !(state.Encounter.ControlsPosition && (!state.Encounter.Target || state.Encounter.Target == targetGuid));
     bool const hunter = build.Class == CLASS_HUNTER;
