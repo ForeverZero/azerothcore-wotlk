@@ -176,6 +176,25 @@ The Vault of Archavon uses strategies for all four watchers in both raid sizes.
   Ranged damage dealers prioritize Frozen Orbs, bots avoid their pulses, and priests and paladins
   can dispel Freezing Ground.
 
+Naxxramas has encounter plans for all 15 fights in both raid sizes.
+
+- Arachnid Quarter. Bots pick up Crypt Guards and move away from Locust Swarm. On Faerlina,
+  damage dealers use a nearby Worshipper to counter Frenzy in 10-player raids, and priests can use
+  Mind Control and Widow's Embrace in 25-player raids. DPS prioritize Web Wraps on Maexxna.
+- Plague Quarter. Bots dispel Noth's curse and clear balcony adds, follow Heigan's next safe
+  section, and time Loatheb's healing around Necrotic Aura while DPS use spores.
+- Military Quarter. Tanks can use Obedience Crystals on Razuvious in 10-player raids. In 25-player
+  raids, priests can control the Understudies. Bots use the Understudies' Bone Barrier and Taunt,
+  keep Gothik targets on their own side of the closed gate, and rotate Four Horsemen positions at
+  three marks where an alternative is available.
+- Construct Quarter. Patchwerk's melee DPS wait for the assigned tanks to be in melee range.
+  Grobbulus's injection targets move away from teammates, and bots avoid poison clouds. Tanks rotate
+  Gluth's healing-reduction debuff while DPS kill Zombie Chow. Bots synchronize Stalagg and Feugen,
+  look for a platform jump to Thaddius, and group by polarity.
+- Frostwyrm Lair. Bots take cover behind Sapphiron's ice blocks and avoid Blizzard. At Kel'Thuzad,
+  they spread, move out of Shadow Fissures and Detonate Mana, interrupt Frostbolt, heal Frost Blast
+  targets, and assign tanks to Icecrown Guardians.
+
 While nearby party members are still fighting, shaman bots can use Reincarnation and druid bots can use
 Rebirth, giving fallen healers and tanks priority. Warlock bots prepare a Soulstone out of combat and bind it
 to an eligible healer or tank. The abilities use their normal spell and item cooldowns.

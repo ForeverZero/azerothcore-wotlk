@@ -168,6 +168,14 @@ struct boss_heigan : public BossAI
         DoMeleeAttackIfReady();
     }
 
+    uint32 GetData(uint32 id) const override
+    {
+        if (id == DATA_HEIGAN_ERUPTION)
+            return _currentSection;
+
+        return BossAI::GetData(id);
+    }
+
     void CheckSafetyDance()
     {
         if (Map* map = me->GetMap())
