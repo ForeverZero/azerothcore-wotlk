@@ -202,6 +202,15 @@ switch to landed drakes, and hunters can remove Molten Fury from Lava Blazes. Wh
 active objectives, assigned damage dealers use it to kill acolytes, disciples, and eggs, then
 use the return portal. A healer can accompany them when another healer can stay outside.
 
+In the Eye of Eternity, bots kill Power Sparks before they reach Malygos and use safe Spark buffs.
+Healers use instant spells during Vortex. On the platform, bots seek Arcane Overload bubbles
+and melee damage dealers can board a landed Hover Disk using its normal click action. They fly
+the disk to Scions of Eternity and use their own class abilities. When the platform breaks, the
+encounter's drakes use flight paths that avoid Static Fields and stay out of Arcane Pulse range.
+Damage drakes build combo points with Flame Spike and spend them on Engulf in Flames. Healing
+drakes use Revivify and Life Burst. The drake targeted by Surge of Power pools power and casts
+Flame Shield near the impact.
+
 While nearby party members are still fighting, shaman bots can use Reincarnation and druid bots can use
 Rebirth, giving fallen healers and tanks priority. Warlock bots prepare a Soulstone out of combat and bind it
 to an eligible healer or tank. The abilities use their normal spell and item cooldowns.

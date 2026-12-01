@@ -31,6 +31,7 @@
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "TemporarySummon.h"
+#include "Vehicle.h"
 #include "WorldSession.h"
 #include "../../../src/server/scripts/Northrend/Naxxramas/naxxramas.h"
 #include <algorithm>
@@ -5239,7 +5240,7 @@ void PlanNaxxAnub(Player& player, Player& owner, BotTalentBuild const& build, Cr
         PlanRaidTankDefensive(player, plan);
 }
 
-bool CastNaxxControlledSpell(Creature& creature, Unit& target, uint32 spell)
+bool CastControlledCreatureSpell(Creature& creature, Unit& target, uint32 spell)
 {
     if (creature.HasSpellCooldown(spell) || creature.IsNonMeleeSpellCast(false) ||
         !creature.IsWithinLOSInMap(&target) || creature.CastSpell(&target, spell, false) != SPELL_CAST_OK)
@@ -5314,7 +5315,7 @@ void PlanNaxxFaerlina(Player& player, Player& owner, BotTalentBuild const& build
         if (Creature* worshipper = charm->ToCreature())
         {
             if (worshipper->GetExactDist(boss) <= 10.0f)
-                CastNaxxControlledSpell(*worshipper, *worshipper, 28732);
+                CastControlledCreatureSpell(*worshipper, *worshipper, 28732);
             else if (worshipper->GetMotionMaster()->GetMotionSlotType(MOTION_SLOT_ACTIVE) != CHASE_MOTION_TYPE)
                 worshipper->GetMotionMaster()->MoveChase(&boss);
         }
@@ -5501,15 +5502,15 @@ void PlanNaxxRazuvious(Player& player, Player& owner, BotTalentBuild const& buil
             Unit const* victim = boss.GetVictim();
             bool const business = victim == knight || !victim || victim->GetEntry() != Understudy ||
                 !victim->HasAura(Barrier);
-            if (business && (!knight->HasAura(Barrier) && CastNaxxControlledSpell(*knight, *knight, Barrier)))
+            if (business && (!knight->HasAura(Barrier) && CastControlledCreatureSpell(*knight, *knight, Barrier)))
                 return;
 
             if (business && victim != knight && knight->HasAura(Barrier) &&
-                knight->IsWithinDistInMap(&boss, 27.0f) && CastNaxxControlledSpell(*knight, boss, Taunt))
+                knight->IsWithinDistInMap(&boss, 27.0f) && CastControlledCreatureSpell(*knight, boss, Taunt))
                 return;
 
             if (knight->IsWithinMeleeRange(&boss))
-                CastNaxxControlledSpell(*knight, boss, BloodStrike);
+                CastControlledCreatureSpell(*knight, boss, BloodStrike);
             else if (knight->GetMotionMaster()->GetMotionSlotType(MOTION_SLOT_ACTIVE) != CHASE_MOTION_TYPE)
                 knight->GetMotionMaster()->MoveChase(&boss);
 
@@ -6154,6 +6155,517 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
     }
 }
 }
+
+namespace Eye
+{
+constexpr uint32 Malygos = 0, PhaseData = 9, DeepBreathData = 10, SurgeSequenceData = 11;
+constexpr uint32 SurgeAgeData = 12;
+constexpr int32 FirstSurgeTarget = 14, LastSurgeTarget = 16;
+constexpr uint32 Vortex = 30090, Spark = 30084, NexusLord = 30245, Scion = 30249;
+constexpr uint32 Disk = 30248, Bubble = 30282, StaticField = 30592, Skytalon = 30161;
+constexpr uint32 ArcaneBreath = 56272, SparkGroundBuff = 55852, BubbleAura = 56432, BubbleProtection = 56438;
+constexpr uint32 FlameSpike = 56091, EngulfInFlames = 56092, Revivify = 57090, LifeBurst = 57143;
+constexpr uint32 FlameShield = 57108, BlazingSpeed = 57092, Surge10 = 57407, Surge25 = 60936;
+constexpr uint32 GroundPhase = 1, DiskPhase = 2, DrakePhase = 3;
+
+Creature* FindAdd(Player& player, uint32 entry, WorldObject const& anchor)
+{
+    Creature* closest = nullptr;
+    for (Creature* creature : RaidCreatures(player, { entry }))
+        if (CanAttack(player, *creature) &&
+            (!closest || anchor.GetExactDistSq(*creature) < anchor.GetExactDistSq(*closest)))
+            closest = creature;
+
+    return closest;
+}
+
+Creature* FindDisk(Player& player)
+{
+    Creature* closest = nullptr;
+    for (Creature* disk : RaidCreatures(player, { Disk }))
+    {
+        Vehicle const* kit = disk->GetVehicleKit();
+        if (kit && kit->HasEmptySeat(0) && !disk->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE) &&
+            std::abs(player.GetPositionZ() - disk->GetPositionZ()) < 4.0f &&
+            (!closest || player.GetExactDistSq(*disk) < player.GetExactDistSq(*closest)))
+            closest = disk;
+    }
+    return closest;
+}
+
+Creature* FindBubble(Player& player)
+{
+    Creature* closest = nullptr;
+    float best = 100.0f;
+    for (Creature* bubble : RaidCreatures(player, { Bubble }))
+    {
+        AuraEffect const* effect = bubble->GetAuraEffect(BubbleAura, EFFECT_1);
+        if (!effect)
+            continue;
+
+        float const radius = 12.0f * (1.0f - 0.02f * float(effect->GetTickNumber() + 1));
+        if (radius < 3.0f)
+            continue;
+
+        float const distance = player.GetExactDist(*bubble);
+        if (distance - radius < best && player.IsWithinLOSInMap(bubble))
+        {
+            best = distance - radius;
+            closest = bubble;
+        }
+    }
+    return closest;
+}
+
+void PlanGround(Player& player, Player& owner, BotTalentBuild const& build, Creature& boss, EncounterPlan& plan)
+{
+    if (build.Role == BotRole::Tank)
+    {
+        auto const tanks = RaidTanksNearBoss(player, owner, boss);
+        Player const* main = RaidMainTank(boss, tanks);
+        plan.Target = &boss;
+        plan.Taunt = (!main || main == &player) && boss.GetVictim() != &player;
+        if (boss.GetVictim() == &player && (player.GetHealthPct() < 50.0f ||
+            (IsCastingEncounterSpell(boss, ArcaneBreath) && player.GetHealthPct() < 80.0f)))
+            PlanRaidTankDefensive(player, plan);
+
+        return;
+    }
+
+    if (build.Role == BotRole::Dps)
+    {
+        if (Creature* spark = FindAdd(player, Spark, boss))
+        {
+            plan.Target = spark;
+            if (player.getClass() == CLASS_DEATH_KNIGHT && !spark->HasDecreaseSpeedAura())
+            {
+                plan.ActionTarget = spark;
+                plan.PrioritySpell = 45524; // Chains of Ice
+            }
+            return;
+        }
+
+        plan.Target = CanAttack(player, boss) ? &boss : nullptr;
+        if (!plan.Target)
+            return;
+
+        if (!HasEncounterAura(player, 55849))
+        {
+            bool const melee = GetCombatBehavior(build).Style == CombatStyle::Melee;
+            for (Creature* spark : RaidCreatures(player, { Spark }))
+                if (spark->HasAura(SparkGroundBuff) && player.IsWithinDistInMap(spark, 23.0f) &&
+                    player.IsWithinLOSInMap(spark) && std::abs(player.GetPositionZ() - spark->GetPositionZ()) < 3.0f &&
+                    (!melee || boss.IsWithinMeleeRange(spark)) && !boss.isInFront(spark))
+                {
+                    if (player.GetExactDist2d(*spark) > 2.0f)
+                        plan.MoveTo = spark->GetPosition();
+
+                    return;
+                }
+        }
+    }
+
+    if (player.IsWithinDistInMap(&boss, 38.0f))
+    {
+        bool const melee = GetCombatBehavior(build).Style == CombatStyle::Melee;
+        PlanDragonGroundPosition(player, boss, plan, false, melee);
+        plan.ControlsPosition = plan.Target != nullptr;
+    }
+}
+
+void PlanPlatform(Player& player, BotTalentBuild const& build, Creature& boss, EncounterPlan& plan)
+{
+    bool const deepBreath = boss.AI() && boss.AI()->GetData(DeepBreathData);
+    if (Creature* bubble = FindBubble(player); bubble && !player.HasAura(BubbleProtection) &&
+        player.GetExactDist2d(*bubble) > 2.0f)
+    {
+        plan.MoveTo = bubble->GetPosition();
+        return;
+    }
+
+    Creature* lord = FindAdd(player, NexusLord, player);
+    Creature* scion = FindAdd(player, Scion, player);
+    bool const melee = GetCombatBehavior(build).Style == CombatStyle::Melee;
+    if (build.Role == BotRole::Dps && melee && !deepBreath && scion)
+        if (Creature* disk = FindDisk(player))
+        {
+            plan.Hold = true;
+            if (player.GetExactDist(*disk) < 4.0f && player.IsWithinLOSInMap(disk))
+                plan.SpellClickTarget = disk;
+            else
+                plan.MoveTo = disk->GetPosition();
+
+            // SpellClick is executed after movement, while the plan holds normal attacks.
+            if (plan.SpellClickTarget)
+                plan.Hold = false;
+
+            return;
+        }
+
+    if (build.Role == BotRole::Tank && lord && (!deepBreath || player.IsWithinMeleeRange(lord)))
+    {
+        plan.Target = lord;
+        plan.Taunt = lord->GetVictim() != &player;
+    }
+    else if (build.Role == BotRole::Dps && (lord || (!melee && scion)))
+    {
+        Creature* target = lord ? lord : scion;
+        if (!deepBreath || (melee ? player.IsWithinMeleeRange(target) : player.IsWithinDistInMap(target, 29.0f)))
+        {
+            plan.Target = target;
+            plan.ControlsPosition = deepBreath;
+        }
+    }
+
+    if (build.Role != BotRole::Healer && !plan.Target)
+        plan.Hold = true;
+
+    if (lord && lord->HasAura(57060))
+    {
+        if (player.getClass() == CLASS_MAGE)
+            plan.PrioritySpell = 30449; // Spellsteal
+        else if (player.getClass() == CLASS_SHAMAN)
+            plan.PrioritySpell = 370; // Purge
+        else if (player.getClass() == CLASS_PRIEST)
+            plan.PrioritySpell = DispelMagic;
+
+        if (plan.PrioritySpell)
+            plan.ActionTarget = lord;
+    }
+}
+
+void Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceScript const& instance,
+    EncounterPlan& plan)
+{
+    if (instance.GetBossState(Malygos) != IN_PROGRESS)
+        return;
+
+    Creature* boss = instance.GetCreature(Malygos);
+    if (!boss || !boss->IsAlive() || !boss->AI())
+        return;
+
+    switch (boss->AI()->GetData(PhaseData))
+    {
+        case GroundPhase: PlanGround(player, owner, build, *boss, plan); break;
+        case DiskPhase: PlanPlatform(player, build, *boss, plan); break;
+        case DrakePhase: plan.Hold = true; break; // The encounter boards living players through the native summon.
+        default: break;
+    }
+}
+
+void FlyTo(Creature& mount, Position const& destination, float tolerance = 3.0f)
+{
+    MotionMaster* motion = mount.GetMotionMaster();
+    if (mount.GetExactDist(destination) < tolerance)
+    {
+        if (motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == POINT_MOTION_TYPE)
+            motion->MovementExpiredOnSlot(MOTION_SLOT_ACTIVE);
+
+        return;
+    }
+
+    float x, y, z;
+    if (motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == POINT_MOTION_TYPE &&
+        motion->GetDestination(x, y, z) && destination.GetExactDist(x, y, z) < tolerance)
+        return;
+
+    motion->MovePoint(CombatPositionPoint, destination, FORCED_MOVEMENT_FLY, 0.0f, false, true, AnimTier::Fly);
+}
+
+void FlyDisk(Player& player, Player& owner, BotTalentBuild const& build, Creature& disk, BotEyeVehicleState& state)
+{
+    Creature* target = ObjectAccessor::GetCreature(disk, state.DiskTarget);
+    if (!target || target->GetEntry() != Scion || !CanAttack(player, *target))
+        target = FindAdd(player, Scion, disk);
+
+    if (!target)
+        target = FindAdd(player, NexusLord, disk);
+
+    if (!target)
+    {
+        state.DiskTarget.Clear();
+        return;
+    }
+
+    state.DiskTarget = target->GetGUID();
+
+    CombatBehavior const& behavior = GetCombatBehavior(build);
+    bool const melee = behavior.Style == CombatStyle::Melee;
+    if ((melee ? player.IsWithinMeleeRange(target) : player.IsWithinDistInMap(target, 25.0f)) &&
+        player.IsWithinLOSInMap(target))
+    {
+        FlyTo(disk, disk.GetPosition());
+        player.SetInFront(target);
+        if (melee && player.GetVictim() != target)
+            player.Attack(target, true);
+
+        if (behavior.Act && !player.IsNonMeleeSpellCast(false))
+            behavior.Act(player, owner, *target);
+
+        return;
+    }
+
+    float const range = melee ? std::max(1.5f, player.GetMeleeRange(target) - 2.0f) : 17.0f;
+    float const angle = target->GetAbsoluteAngle(&disk);
+    Position const destination(target->GetPositionX() + range * std::cos(angle),
+        target->GetPositionY() + range * std::sin(angle), target->GetPositionZ(), angle + float(M_PI));
+    FlyTo(disk, destination, 0.9f);
+}
+
+bool CastDrakeSpell(Creature& drake, Unit& target, uint32 spell)
+{
+    SpellInfo const* info = sSpellMgr->GetSpellInfo(spell);
+    CharmInfo* charm = drake.GetCharmInfo();
+    return info && drake.HasSpell(spell) && (!charm || !charm->GetGlobalCooldownMgr().HasGlobalCooldown(info)) &&
+        CastControlledCreatureSpell(drake, target, spell);
+}
+
+float FlightClearance(Position const& position, Creature const& boss, std::list<Creature*> const& fields)
+{
+    float clearance = position.GetExactDist(boss) - (31.0f + boss.GetCombatReach());
+    for (Creature const* field : fields)
+        clearance = std::min(clearance, position.GetExactDist(*field) - 33.0f);
+
+    return clearance;
+}
+
+bool PositionDrake(Player& player, Creature& drake, Creature& boss)
+{
+    auto const fields = RaidCreatures(player, { StaticField });
+    float const current = FlightClearance(drake, boss, fields);
+    std::optional<Position> fallback;
+    for (uint32 step = 0; step < 24; ++step)
+    {
+        float const angle = boss.GetHomePosition().GetOrientation() + float(step) * float(M_PI) / 12.0f;
+        Position const destination(boss.GetPositionX() + 48.0f * std::cos(angle),
+            boss.GetPositionY() + 48.0f * std::sin(angle), boss.GetPositionZ(), angle + float(M_PI));
+        if (FlightClearance(destination, boss, fields) < 1.0f)
+            continue;
+
+        if (!fallback)
+            fallback = destination;
+
+        bool safeRoute = true;
+        for (float fraction : { 0.25f, 0.5f, 0.75f })
+        {
+            Position const sample(std::lerp(drake.GetPositionX(), destination.GetPositionX(), fraction),
+                std::lerp(drake.GetPositionY(), destination.GetPositionY(), fraction),
+                std::lerp(drake.GetPositionZ(), destination.GetPositionZ(), fraction));
+            if (FlightClearance(sample, boss, fields) < std::min(0.0f, current) - 1.0f)
+                safeRoute = false;
+        }
+
+        if (safeRoute)
+        {
+            FlyTo(drake, destination);
+            return current < 0.0f || drake.GetExactDist(destination) > 27.0f;
+        }
+    }
+
+    if (current < 0.0f && fallback)
+        FlyTo(drake, *fallback);
+
+    return current < 0.0f;
+}
+
+bool HandleSurge(Creature& drake, Creature& boss, BotEyeVehicleState& state)
+{
+    uint32 const sequence = boss.AI()->GetData(SurgeSequenceData);
+    if (sequence != state.SurgeSequence)
+    {
+        state.SurgeSequence = sequence;
+        state.ShieldedForSurge = false;
+    }
+
+    bool marked = false;
+    for (int32 slot = FirstSurgeTarget; slot <= LastSurgeTarget; ++slot)
+        marked |= boss.AI()->GetGUID(slot) == drake.GetGUID();
+
+    bool const burning = drake.HasAura(Surge10) || drake.HasAura(Surge25);
+    Milliseconds const warningAge{boss.AI()->GetData(SurgeAgeData)};
+    if (!marked || state.ShieldedForSurge || (!burning && warningAge > Seconds{4}))
+        return false;
+
+    uint8 const points = drake.GetComboPoints();
+    auto const delay = points >= 3 ? Milliseconds{2300} : Milliseconds{2800};
+    if (points && (burning || warningAge >= delay))
+        state.ShieldedForSurge = CastDrakeSpell(drake, drake, FlameShield);
+
+    if (state.ShieldedForSurge)
+        return true;
+
+    if (points < 3 && drake.GetPower(POWER_ENERGY) >= 35)
+    {
+        if (Unit* target = drake.GetComboTarget(); target && target != &boss && target->IsAlive())
+            CastDrakeSpell(drake, *target, Revivify);
+        else
+            CastDrakeSpell(drake, boss, FlameSpike);
+    }
+
+    // Hold both energy and combo points until Flame Shield can cover the damaging aura.
+    return true;
+}
+
+void HealDrakes(Player& player, Player& owner, Creature& drake)
+{
+    Unit* lowest = &drake;
+    uint32 injured = 0;
+    VisitHealingParty(player, owner, [&](Player& ally)
+    {
+        Unit* mount = ally.GetVehicleBase();
+        if (mount && mount->GetEntry() == Skytalon && mount->IsAlive() && drake.IsWithinDistInMap(mount, 53.0f) &&
+            drake.IsWithinLOSInMap(mount))
+        {
+            if (mount->GetHealthPct() < 83.0f)
+                ++injured;
+
+            if (mount->GetHealthPct() < lowest->GetHealthPct())
+                lowest = mount;
+        }
+    });
+
+    uint8 const points = drake.GetComboPoints();
+    bool const burst = (points >= 3 && (injured >= 2 || lowest->GetHealthPct() < 45.0f)) ||
+        (points >= 5 && lowest->GetHealthPct() < 90.0f);
+    if (burst)
+    {
+        if (drake.GetPower(POWER_ENERGY) >= 75)
+            CastDrakeSpell(drake, drake, LifeBurst);
+
+        return;
+    }
+
+    if (points >= 5 && drake.GetPower(POWER_ENERGY) < 75)
+        return;
+
+    if (Unit* target = drake.GetComboTarget(); points && target && target->GetEntry() == Skytalon &&
+        target->IsAlive() && drake.IsWithinDistInMap(target, 50.0f) && drake.IsWithinLOSInMap(target) &&
+        lowest->GetHealthPct() >= 40.0f)
+        lowest = target;
+
+    if (drake.GetPower(POWER_ENERGY) >= 35)
+        CastDrakeSpell(drake, *lowest, Revivify);
+}
+
+void FlyDrake(Player& player, Player& owner, BotTalentBuild const& build, Creature& drake, Creature& boss,
+    BotEyeVehicleState& state)
+{
+    bool const escaping = PositionDrake(player, drake, boss);
+    if (!boss.AI() || boss.AI()->GetData(PhaseData) != DrakePhase)
+        return;
+
+    if (HandleSurge(drake, boss, state))
+        return;
+
+    if (escaping && CastDrakeSpell(drake, drake, BlazingSpeed))
+        return;
+
+    if (build.Role == BotRole::Healer)
+    {
+        HealDrakes(player, owner, drake);
+        return;
+    }
+
+    if (drake.GetHealthPct() < 25.0f && (!drake.HasAura(Revivify, drake.GetGUID()) || !drake.GetComboPoints()) &&
+        CastDrakeSpell(drake, drake, Revivify))
+        return;
+
+    if (!drake.IsValidAttackTarget(&boss) || !drake.IsWithinDistInMap(&boss, 57.0f))
+        return;
+
+    if (drake.GetComboPoints(&boss) >= 2)
+    {
+        if (drake.GetPower(POWER_ENERGY) >= 75)
+            CastDrakeSpell(drake, boss, EngulfInFlames);
+
+        return;
+    }
+
+    if (drake.GetPower(POWER_ENERGY) >= 35)
+        CastDrakeSpell(drake, boss, FlameSpike);
+}
+
+void HealInVortex(Player& player, Player& owner)
+{
+    Unit* target = nullptr;
+    VisitHealingParty(player, owner, [&](Player& ally)
+    {
+        if (ally.GetHealthPct() < 78.0f && (!target || ally.GetHealthPct() < target->GetHealthPct()))
+            target = &ally;
+    });
+    if (!target)
+        return;
+
+    switch (player.getClass())
+    {
+        case CLASS_PRIEST:
+            if (!target->HasAura(6788) && TryCombatSpell(player, *target, 17))
+                return;
+
+            TryCombatSpell(player, *target, 139);
+            break;
+        case CLASS_DRUID: TryCombatSpell(player, *target, 774); break;
+        case CLASS_PALADIN: TryCombatSpell(player, *target, 20473); break;
+        case CLASS_SHAMAN: TryCombatSpell(player, *target, 61295); break;
+        default: break;
+    }
+}
+}
+}
+
+bool UpdateEncounterVehicle(Player& player, Player& owner, BotTalentBuild const& build, BotCombatState& state,
+    TimePoint now)
+{
+    if (player.GetMapId() != MAP_THE_EYE_OF_ETERNITY)
+        return false;
+
+    Unit* base = player.GetVehicleBase();
+    Creature* mount = base ? base->ToCreature() : nullptr;
+    if (!mount)
+    {
+        state.EyeVehicle = {};
+        return false;
+    }
+
+    uint32 const entry = mount->GetEntry();
+    if (entry != Eye::Vortex && entry != Eye::Disk && entry != Eye::Skytalon)
+        return false;
+
+    InstanceScript const* instance = player.GetInstanceScript();
+    Creature* boss = instance ? instance->GetCreature(Eye::Malygos) : nullptr;
+    if (!mount->IsAlive() || !boss || !boss->IsAlive() || instance->GetBossState(Eye::Malygos) != IN_PROGRESS)
+        return true;
+
+    auto& vehicle = state.EyeVehicle;
+    if (vehicle.Mount != mount->GetGUID())
+    {
+        vehicle = {};
+        vehicle.Mount = mount->GetGUID();
+        player.AttackStop();
+        StopCombatPet(player);
+    }
+
+    if (now < vehicle.NextUpdate)
+        return true;
+
+    vehicle.NextUpdate = now + Milliseconds{150};
+    if (entry == Eye::Vortex)
+    {
+        if (build.Role == BotRole::Healer)
+            Eye::HealInVortex(player, owner);
+
+        return true;
+    }
+
+    if (Vehicle const* kit = mount->GetVehicleKit(); !kit || kit->GetPassenger(0) != &player)
+        return true;
+
+    if (entry == Eye::Disk)
+        Eye::FlyDisk(player, owner, build, *mount, vehicle);
+    else
+        Eye::FlyDrake(player, owner, build, *mount, *boss, vehicle);
+
+    return true;
 }
 
 BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBuild const& build,
@@ -6204,6 +6716,9 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
 
     if (instance && player.GetMapId() == MAP_THE_OBSIDIAN_SANCTUM)
         Obsidian::Plan(player, owner, build, *instance, plan);
+
+    if (instance && player.GetMapId() == MAP_THE_EYE_OF_ETERNITY)
+        Eye::Plan(player, owner, build, *instance, plan);
 
     if (!plan.Target && !plan.Hold && build.Role == BotRole::Tank && player.GetMap()->IsDungeon())
     {

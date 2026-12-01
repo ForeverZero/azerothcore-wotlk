@@ -26,6 +26,7 @@
 #include "ScriptedCreature.h"
 #include "SpellScript.h"
 #include "SpellScriptLoader.h"
+#include "Timer.h"
 #include "Vehicle.h"
 #include "eye_of_eternity.h"
 
@@ -173,12 +174,6 @@ enum Texts
     SAY_ALEXSTRASZA_FOUR  = 3,
 };
 
-enum MalygosData
-{
-    DATA_FIRST_SURGE_TARGET_GUID = 14,
-    NUM_MAX_SURGE_TARGETS        = 3,
-};
-
 enum Phases
 {
     PHASE_NONE = 0,
@@ -207,6 +202,9 @@ struct boss_malygos : public BossAI
     uint8 IntroCounter;
     bool bLockHealthCheck;
     bool _executingVortex;
+    bool _deepBreath;
+    uint32 _surgeSequence;
+    uint32 _surgeWarningTime;
     ObjectGuid _surgeTargetGUID[NUM_MAX_SURGE_TARGETS];
 
     void Reset() override
@@ -218,6 +216,9 @@ struct boss_malygos : public BossAI
         IntroCounter = 0;
         bLockHealthCheck = false;
         _executingVortex = false;
+        _deepBreath = false;
+        _surgeSequence = 0;
+        _surgeWarningTime = 0;
         for (uint8 i = 0; i < NUM_MAX_SURGE_TARGETS; ++i)
             _surgeTargetGUID[i].Clear();
 
@@ -242,6 +243,25 @@ struct boss_malygos : public BossAI
         if (id >= DATA_FIRST_SURGE_TARGET_GUID && id < DATA_FIRST_SURGE_TARGET_GUID + NUM_MAX_SURGE_TARGETS)
             return _surgeTargetGUID[id - DATA_FIRST_SURGE_TARGET_GUID];
         return ObjectGuid::Empty;
+    }
+
+    uint32 GetData(uint32 id) const override
+    {
+        switch (id)
+        {
+            case DATA_MALYGOS_PHASE:
+                if (!events.GetPhaseMask())
+                    return PHASE_NONE;
+
+                if (events.IsInPhase(PHASE_THREE))
+                    return PHASE_THREE;
+
+                return events.IsInPhase(PHASE_TWO) ? PHASE_TWO : PHASE_ONE;
+            case DATA_MALYGOS_DEEP_BREATH: return _deepBreath;
+            case DATA_MALYGOS_SURGE_SEQUENCE: return _surgeSequence;
+            case DATA_MALYGOS_SURGE_AGE: return GetMSTimeDiffToNow(_surgeWarningTime);
+            default: return BossAI::GetData(id);
+        }
     }
 
     void MovementInform(uint32 type, uint32 id) override
@@ -559,6 +579,7 @@ struct boss_malygos : public BossAI
         break;
         case EVENT_RESUME_FLYING_CIRCLES_PH_2:
         {
+            _deepBreath = false;
             float angle = CenterPos.GetAngle(me);
             float dist = Phase2NorthPos.GetExactDist2d(&CenterPos);
             float newangle = angle + 0.5f;
@@ -568,6 +589,7 @@ struct boss_malygos : public BossAI
         break;
         case EVENT_MOVE_TO_SURGE_OF_POWER:
         {
+            _deepBreath = true;
             Talk(SAY_DEEP_BREATH);
             float angle = CenterPos.GetAngle(me);
             me->GetMotionMaster()->MoveIdle();
@@ -652,6 +674,7 @@ struct boss_malygos : public BossAI
             Talk(SAY_INTRO_PHASE_3);
             break;
         case EVENT_START_PHASE_3:
+            _deepBreath = false;
             events.SetPhase(PHASE_THREE);
             SetInvincibility(false);
             me->GetMap()->SetZoneOverrideLight(AREA_EYE_OF_ETERNITY, LIGHT_OBSCURE_ARCANE_RUNES, 1s);
@@ -678,6 +701,8 @@ struct boss_malygos : public BossAI
             break;
         case EVENT_SPELL_PH3_SURGE_OF_POWER:
         {
+            ++_surgeSequence;
+            _surgeWarningTime = getMSTime();
             if (Is25ManRaid())
             {
                 for (uint8 i = 0; i < NUM_MAX_SURGE_TARGETS; ++i)

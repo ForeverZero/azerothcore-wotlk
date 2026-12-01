@@ -29,6 +29,15 @@ struct BotOnyxiaState
     TimePoint EruptionClear{};
 };
 
+struct BotEyeVehicleState
+{
+    ObjectGuid Mount;
+    ObjectGuid DiskTarget;
+    TimePoint NextUpdate{};
+    uint32 SurgeSequence = 0;
+    bool ShieldedForSurge = false;
+};
+
 struct BotCombatState
 {
     TimePoint NextPositionCheck{};
@@ -38,6 +47,7 @@ struct BotCombatState
     BotEncounterDecision Encounter;
     std::optional<Position> MechanicDestination;
     BotOnyxiaState Onyxia;
+    BotEyeVehicleState EyeVehicle;
 };
 
 bool BuffNearbyParty(Player& caster);
@@ -54,6 +64,8 @@ bool IsInObsidianTwilight(Player const& player);
 ObjectGuid SelectCombatTarget(Player& player, Player& owner, BotTalentBuild const& build);
 BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBuild const& build,
     BotCombatState& state, TimePoint now);
+bool UpdateEncounterVehicle(Player& player, Player& owner, BotTalentBuild const& build, BotCombatState& state,
+    TimePoint now);
 void StopCombatPet(Player& player);
 void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, ObjectGuid target,
     BotCombatState& state, TimePoint now);

@@ -1143,6 +1143,13 @@ void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now
     }
 
     ObjectGuid target;
+    if (player.IsInMap(owner) &&
+        PlayerBots::UpdateEncounterVehicle(player, *owner, *bot.Build, bot.CombatState, now))
+    {
+        StopBotRest(bot, player);
+        return;
+    }
+
     bool const compatiblePhase = player.InSamePhase(owner) || PlayerBots::IsInObsidianTwilight(player) ||
         PlayerBots::IsInObsidianTwilight(*owner);
     if (player.IsInMap(owner) && compatiblePhase && !player.IsMounted() && !player.GetVehicle())
