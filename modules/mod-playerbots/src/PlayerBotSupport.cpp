@@ -5967,7 +5967,7 @@ void PlanTwilight(Player& player, Player& owner, BotTalentBuild const& build, En
         ApproachPortal(player, *portal, plan);
 }
 
-bool CollectHazards(Player& player, EncounterPlan& plan)
+bool CollectWaveAndFissureHazards(Player& player, EncounterPlan& plan)
 {
     bool waveActive = false;
     SpellInfo const* waveDamage = sSpellMgr->GetSpellInfo(57491);
@@ -6049,7 +6049,7 @@ void PlanTanks(Player& player, Player& owner, Creature& boss, std::vector<Unit*>
     plan.Hold = !plan.Target;
 }
 
-void Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceScript const& instance,
+void Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceScript& instance,
     EncounterPlan& plan)
 {
     if (IsInObsidianTwilight(player))
@@ -6076,7 +6076,7 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
     if (!boss || !boss->IsAlive() || !player.IsWithinDistInMap(boss, CombatAssistRange))
         return;
 
-    bool const waveActive = CollectHazards(player, plan);
+    bool const waveActive = CollectWaveAndFissureHazards(player, plan);
     if (build.Role != BotRole::Tank)
         if (GameObject* portal = FindPortal(player, EnterPortal);
             portal && AssignedToPortal(player, *portal) && HasPortalObjectives(player, *portal))
@@ -6334,7 +6334,7 @@ void PlanPlatform(Player& player, BotTalentBuild const& build, Creature& boss, E
     }
 }
 
-void Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceScript const& instance,
+void Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceScript& instance,
     EncounterPlan& plan)
 {
     if (instance.GetBossState(Malygos) != IN_PROGRESS)
@@ -6631,7 +6631,7 @@ bool UpdateEncounterVehicle(Player& player, Player& owner, BotTalentBuild const&
     if (entry != Eye::Vortex && entry != Eye::Disk && entry != Eye::Skytalon)
         return false;
 
-    InstanceScript const* instance = player.GetInstanceScript();
+    InstanceScript* instance = player.GetInstanceScript();
     Creature* boss = instance ? instance->GetCreature(Eye::Malygos) : nullptr;
     if (!mount->IsAlive() || !boss || !boss->IsAlive() || instance->GetBossState(Eye::Malygos) != IN_PROGRESS)
         return true;
@@ -6692,7 +6692,7 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
         { TwinValkyr, PlanTwinValkyr },
         { Anubarak, PlanAnubarak },
     };
-    InstanceScript const* instance = player.GetInstanceScript();
+    InstanceScript* instance = player.GetInstanceScript();
     if (instance && player.GetMapId() == TrialOfTheCrusader)
     {
         for (Strategy const& strategy : strategies)
