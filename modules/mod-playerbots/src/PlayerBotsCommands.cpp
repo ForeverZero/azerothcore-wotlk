@@ -898,6 +898,16 @@ void UpdateFollow(PlayerBot& bot, Player& player, Player& owner, TimePoint now)
         return;
     }
 
+    // Harvest Soul may send only the summoner or only the bot to a different room on this map.
+    if (PlayerBots::IsInFrostmourne(player) != PlayerBots::IsInFrostmourne(owner))
+    {
+        bot.OutOfRangeSince.reset();
+        if (player.GetMotionMaster()->GetMotionSlotType(MOTION_SLOT_ACTIVE) == FOLLOW_MOTION_TYPE)
+            StopBotMovement(player);
+
+        return;
+    }
+
     float const distance = player.GetExactDist(owner.GetPosition());
     if (distance <= teleportDistance)
         bot.OutOfRangeSince.reset();

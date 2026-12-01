@@ -34,6 +34,7 @@
 #include "Vehicle.h"
 #include "Weather.h"
 #include "icecrown_citadel.h"
+#include "icecrown_lich_king_data.h"
 
 enum Texts
 {
@@ -127,8 +128,8 @@ enum Spells
     SPELL_SUMMON_SHAMBLING_HORROR       = 70372,
     SPELL_SUMMON_DRUDGE_GHOULS          = 70358,
     SPELL_INFEST                        = 70541, //cast time 2 sec
-    SPELL_NECROTIC_PLAGUE               = 70337,
-    SPELL_NECROTIC_PLAGUE_JUMP          = 70338,
+    SPELL_NECROTIC_PLAGUE               = IcecrownLichKing::NecroticPlague,
+    SPELL_NECROTIC_PLAGUE_JUMP          = IcecrownLichKing::NecroticPlagueJump,
     SPELL_PLAGUE_SIPHON                 = 74074,
     SPELL_SHADOW_TRAP                   = 73539,
     SPELL_SHADOW_TRAP_AURA              = 73525,
@@ -289,17 +290,10 @@ enum EventGroups
     EVENT_GROUP_VILE_SPIRITS,
 };
 
-enum Phases
-{
-    PHASE_NONE                  = 0,
-    PHASE_INTRO                 = 1,
-    PHASE_ONE                   = 2,
-    PHASE_TWO                   = 3,
-    PHASE_THREE                 = 4,
-    PHASE_TRANSITION            = 5,
-    PHASE_FROSTMOURNE           = 6, // only set on heroic mode when all players are sent into frostmourne
-    PHASE_OUTRO                 = 7,
+using enum IcecrownLichKing::Phase;
 
+enum LichKingPhaseMasks
+{
     PHASE_MASK_NO_CAST_CHECK    = (1 << PHASE_TRANSITION) | (1 << PHASE_FROSTMOURNE) | (1 << PHASE_OUTRO),
     PHASE_MASK_NO_VICTIM        = (1 << PHASE_INTRO) | (1 << PHASE_OUTRO) | (1 << PHASE_FROSTMOURNE),
 };
@@ -1230,6 +1224,8 @@ public:
         {
             switch (type)
             {
+                case IcecrownLichKing::PhaseData:
+                    return _phase;
                 case DATA_PLAGUE_STACK:
                     return _necroticPlagueStack;
                 case DATA_VILE:
