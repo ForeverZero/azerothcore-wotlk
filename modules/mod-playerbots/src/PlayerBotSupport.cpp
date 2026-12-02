@@ -379,7 +379,6 @@ enum PaladinSpell : uint32
     StartingSealOfRighteousness = 20154,
     HolyShield = 20925,
     DivineProtection = 498,
-    LayOnHands = 633,
     Forbearance = 25771,
     DivinePlea = 54428,
     HandOfReckoning = 62124,
@@ -3339,6 +3338,51 @@ bool PrepareSoulstone(Player& player)
 
     return ReadySpell(player, CreateSoulstone) && EnsureSpellReagents(player, *create) &&
            player.CastSpell(&player, create, false) == SPELL_CAST_OK;
+}
+
+bool TryHealerLayOnHands(Player& player, Player& owner)
+{
+    if (player.IsNonMeleeSpellCast(false) || player.HasSpellCooldown(LayOnHands))
+        return false;
+
+    SpellInfo const* spell = sSpellMgr->GetSpellInfo(LayOnHands);
+    for (uint32 rank = sSpellMgr->GetNextSpellInChain(LayOnHands); rank; rank = sSpellMgr->GetNextSpellInChain(rank))
+    {
+        SpellInfo const* next = sSpellMgr->GetSpellInfo(rank);
+        if (!next || next->SpellLevel > player.GetLevel())
+            break;
+        spell = next;
+    }
+    if (!spell || player.HasSpellCooldown(spell->Id) || player.GetGlobalCooldownMgr().HasGlobalCooldown(spell))
+        return false;
+
+    Player* target = nullptr;
+    float lowest = 25.0f;
+    VisitHealingParty(player, owner, [&](Player& ally)
+    {
+        if (ally.GetHealthPct() < lowest && !ally.HasAura(Forbearance) &&
+            (&player == &ally || (player.IsWithinDistInMap(&ally, spell->GetMaxRange(true, &player)) &&
+                player.IsWithinLOSInMap(&ally))))
+        {
+            target = &ally;
+            lowest = ally.GetHealthPct();
+        }
+    });
+    if (!target)
+        return false;
+
+    if (spell->CheckShapeshift(player.GetShapeshiftForm()) != SPELL_CAST_OK)
+    {
+        for (uint32 form : DruidCombatForms)
+            if (player.HasAura(form, player.GetGUID()))
+            {
+                player.RemoveAurasDueToSpell(form, player.GetGUID());
+                return true;
+            }
+        return false;
+    }
+
+    return player.CastSpell(target, spell, false) == SPELL_CAST_OK;
 }
 
 bool ResurrectNearbyParty(Player& player, bool battle, bool grantRebirth)

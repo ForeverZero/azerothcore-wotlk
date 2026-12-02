@@ -81,6 +81,8 @@ using namespace Acore::ChatCommands;
 using PlayerBots::BotRole;
 using PlayerBots::BotTalentBuild;
 std::atomic<bool> HealerBattleResurrection{true};
+std::atomic<bool> HealerLayOnHands{true};
+std::atomic<bool> JormungarDamageReduction{true};
 
 struct ClassName
 {
@@ -1222,6 +1224,10 @@ void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now
 
     bot.State = BotState::Combat;
     bot.OutOfRangeSince.reset();
+    if (bot.Build->Role == BotRole::Healer && HealerLayOnHands.load(std::memory_order_relaxed) &&
+        PlayerBots::TryHealerLayOnHands(player, *owner))
+        return;
+
     if (UpdateBotMode(bot, player, now, true))
         return;
 
@@ -1633,8 +1639,10 @@ public:
         ScaleDamage(target, attacker, damage);
     }
 
-    void ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage, SpellInfo const*) override
+    void ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage, SpellInfo const* spell) override
     {
+        if (damage > 0 && ReduceJormungarDamage(target, spell))
+            damage /= 10;
         ScaleDamage(target, attacker, damage);
     }
 
@@ -1642,10 +1650,26 @@ public:
     {
         // The core also calls this hook for periodic healing.
         if (spell && !spell->IsPositive() && !spell->HasAura(SPELL_AURA_PERIODIC_DAMAGE_PERCENT))
+        {
+            if (ReduceJormungarDamage(target, spell))
+                damage /= 10;
             ScaleDamage(target, attacker, damage);
+        }
     }
 
 private:
+    static bool ReduceJormungarDamage(Unit const* target, SpellInfo const* spell)
+    {
+        if (!spell || !target || !target->IsPlayer() || target->GetMapId() != 649 ||
+            !JormungarDamageReduction.load(std::memory_order_relaxed))
+            return false;
+
+        uint32 const id = spell->Id;
+        bool const jormungarDamage = id == 66823 || id == 66869 || id == 66870 || id == 66881 || id == 66882 ||
+            (id >= 67618 && id <= 67623) || (id >= 67638 && id <= 67643);
+        return jormungarDamage && IsRegisteredBot(*target->ToPlayer());
+    }
+
     template <typename Damage>
     static void ScaleDamage(Unit const* target, Unit const* attacker, Damage& damage)
     {
@@ -1674,22 +1698,25 @@ private:
     }
 };
 
-class PlayerBotsResurrection final : public AllSpellScript
+class PlayerBotsHealerCooldowns final : public AllSpellScript
 {
 public:
-    PlayerBotsResurrection() : AllSpellScript("PlayerBotsResurrection", { ALLSPELLHOOK_ON_CAST }) { }
+    PlayerBotsHealerCooldowns() : AllSpellScript("PlayerBotsHealerCooldowns", { ALLSPELLHOOK_ON_CAST }) { }
 
     void OnSpellCast(Spell*, Unit* caster, SpellInfo const* spell, bool) override
     {
-        if (!caster || !caster->IsPlayer() || !HealerBattleResurrection.load(std::memory_order_relaxed) ||
-            sSpellMgr->GetFirstSpellInChain(spell->Id) != PlayerBots::Rebirth)
+        if (!caster || !caster->IsPlayer())
+            return;
+        uint32 const first = sSpellMgr->GetFirstSpellInChain(spell->Id);
+        if ((first != PlayerBots::Rebirth || !HealerBattleResurrection.load(std::memory_order_relaxed)) &&
+            (first != PlayerBots::LayOnHands || !HealerLayOnHands.load(std::memory_order_relaxed)))
             return;
         Player* player = caster->ToPlayer();
         if (RegisteredBotRole(*player) == BotRole::Healer)
         {
             player->AddSpellCooldown(spell->Id, 0, 120000);
-            if (spell->Id != PlayerBots::Rebirth)
-                player->AddSpellCooldown(PlayerBots::Rebirth, 0, 120000);
+            if (spell->Id != first)
+                player->AddSpellCooldown(first, 0, 120000);
         }
     }
 };
@@ -1703,6 +1730,10 @@ public:
     void OnAfterConfigLoad(bool) override
     {
         HealerBattleResurrection.store(sConfigMgr->GetOption<bool>("PlayerBots.Cheats.HealerBattleResurrection", true),
+            std::memory_order_relaxed);
+        HealerLayOnHands.store(sConfigMgr->GetOption<bool>("PlayerBots.Cheats.HealerLayOnHands", true),
+            std::memory_order_relaxed);
+        JormungarDamageReduction.store(sConfigMgr->GetOption<bool>("PlayerBots.Cheats.JormungarDamageReduction", true),
             std::memory_order_relaxed);
         for (uint32 level = 1; level <= MaxBotDamageLevel; ++level)
         {
@@ -2026,6 +2057,6 @@ void Addmod_playerbotsScripts()
     new PlayerBotsOwnerEvents();
     new PlayerBotsGroupEvents();
     new PlayerBotsCombatModifiers();
-    new PlayerBotsResurrection();
+    new PlayerBotsHealerCooldowns();
     new PlayerBotsWorldEvents();
 }

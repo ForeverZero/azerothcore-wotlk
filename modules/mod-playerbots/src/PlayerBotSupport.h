@@ -74,6 +74,8 @@ bool UpdateClassMode(Player& player, BotTalentBuild const& build, bool fighting,
 bool PrepareForCombat(Player& player, BotTalentBuild const& build);
 bool PrepareHunterPet(Player& player, uint32& entry);
 inline constexpr uint32 Rebirth = 20484;
+inline constexpr uint32 LayOnHands = 633;
+bool TryHealerLayOnHands(Player& player, Player& owner);
 bool ResurrectNearbyParty(Player& player, bool battle = false, bool grantRebirth = false);
 bool TryBattleSelfResurrection(Player& player);
 void RestockReincarnation(Player& player);

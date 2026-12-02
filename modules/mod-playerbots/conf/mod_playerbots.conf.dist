@@ -102,3 +102,11 @@ PlayerBots.Healer.ManaCostMultiplier = 0.5
 #     Disabled uses normal class resurrection rules. Changes take effect on configuration reload.
 #     Default: 1 (enabled)
 PlayerBots.Cheats.HealerBattleResurrection = 1
+
+# Reduce Slime Pool, Burning Bile and Paralytic Toxin damage to bots in Trial of the Crusader by 90%.
+# Default: 1 (enabled)
+PlayerBots.Cheats.JormungarDamageReduction = 1
+
+# Let healer bots cast Lay on Hands in combat with a two-minute cooldown per caster.
+# Default: 1 (enabled)
+PlayerBots.Cheats.HealerLayOnHands = 1
