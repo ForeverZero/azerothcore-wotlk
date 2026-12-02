@@ -60,6 +60,7 @@ bool HasEncounterAura(Unit const& unit, uint32 first);
 constexpr uint32 ChampionAntiAoe = 68595;
 constexpr uint32 ChampionUnstableAffliction = 65812;
 constexpr uint32 AnubarakBurrower = 34607, AnubarakPermafrost = 66193;
+constexpr uint32 AnubarakFrostSphere = 34606;
 
 bool IsUnprotectedBurrower(Unit const& unit)
 {
@@ -512,6 +513,8 @@ bool SafeDamageArea(Player const& player, Player const& owner, Unit const& cente
         // The champions' area-damage reduction makes these rotations waste their burst and break control.
         if (!IsFightingParty(player, owner, *enemy) || enemy->HasBreakableByDamageCrowdControlAura() ||
             IsUnprotectedBurrower(*enemy) ||
+            (player.GetMapId() == MAP_TRIAL_OF_THE_CRUSADER && player.GetMap()->IsHeroic() &&
+                enemy->GetEntry() == AnubarakFrostSphere) ||
             (player.GetMapId() == MAP_TRIAL_OF_THE_CRUSADER && enemy->HasAura(ChampionAntiAoe)))
             return true;
 
@@ -5878,7 +5881,7 @@ void PlanTwinValkyr(Player& player, Player& owner, BotTalentBuild const& build, 
 
 namespace AnubarakStrategy
 {
-constexpr uint32 Scarab = 34605, FrostSphere = 34606, Spike = 34660;
+constexpr uint32 Scarab = 34605, Spike = 34660;
 constexpr uint32 Pursued = 67574, Submerge = 65981, FrostModel = 66185, Swarm = 66118;
 constexpr uint32 PenetratingCold = 66013, ShadowStrike = 66134;
 
@@ -6101,11 +6104,11 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
     Creature* spike = nullptr;
     bool const pursued = HasEncounterAura(player, Pursued);
     bool sphereFalling = false;
-    for (Creature* creature : RaidCreatures(player, { AnubarakBurrower, Scarab, FrostSphere, Spike }))
+    for (Creature* creature : RaidCreatures(player, { AnubarakBurrower, Scarab, AnubarakFrostSphere, Spike }))
     {
         switch (creature->GetEntry())
         {
-            case FrostSphere:
+            case AnubarakFrostSphere:
                 // The sphere casts a persistent area spell once it lands. The area has its own object.
                 if (DynamicObject* patch =
                     creature->GetDynObject(sSpellMgr->GetSpellIdForDifficulty(AnubarakPermafrost, creature)))
@@ -6183,10 +6186,13 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
         return;
     }
 
+    bool const heroic = player.GetMap()->IsHeroic();
+    Unit const* runner = underground && spike ? spike->GetVictim() : nullptr;
+    bool const needsIce = ice.empty() && (underground ? runner && runner->IsPlayer() : !burrowers.empty());
     Creature* sphere = nullptr;
-    if (!sphereFalling && !spheres.empty() && GetCombatBehavior(build).Style == CombatStyle::Ranged)
+    if ((!heroic || needsIce) && !sphereFalling && !spheres.empty() &&
+        GetCombatBehavior(build).Style == CombatStyle::Ranged)
     {
-        Unit const* runner = underground && spike ? spike->GetVictim() : nullptr;
         Unit const& anchor = runner ? *runner : *boss;
         sphere = *std::ranges::min_element(spheres, {}, [&](Creature const* candidate)
         {
@@ -6212,13 +6218,77 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
         plan.Target = sphere;
     else if (!scarabs.empty() && (!exposed || !swarm || player.GetMap()->IsHeroic()))
         plan.Target = scarabs.front();
-    else if (!underground && sphere && ice.size() < 2 && !swarm)
+    else if (!heroic && !underground && sphere && ice.size() < 2 && !swarm)
         plan.Target = sphere;
     else if (exposed)
         plan.Target = boss;
     else if (!burrowers.empty())
         plan.Hold = true;
 }
+}
+
+void PlanTrialShamanHaste(Player& player, Player& owner, InstanceScript& instance, uint32 encounter,
+    EncounterPlan& plan)
+{
+    if (player.getClass() != CLASS_SHAMAN || plan.PrioritySpell || plan.Hold || plan.MoveTo ||
+        plan.SpellClickTarget || !plan.InterruptTargets.empty())
+        return;
+
+    constexpr uint32 Heroism = 32182, Bloodlust = 2825, Exhaustion = 57723, Sated = 57724;
+    uint32 const spell = ReadySpell(player, Heroism) ? Heroism : ReadySpell(player, Bloodlust) ? Bloodlust : 0;
+    if (!spell || player.HasAura(Exhaustion) || player.HasAura(Sated))
+        return;
+
+    auto active = [&](uint32 data) -> Creature*
+    {
+        Creature* boss = instance.GetCreature(data);
+        return boss && boss->IsAlive() && boss->IsInCombat() && CanAttack(player, *boss) ? boss : nullptr;
+    };
+    bool burst = false;
+    switch (encounter)
+    {
+        case NorthrendBeasts:
+            if (Creature* icehowl = active(IcehowlData))
+                burst = icehowl->HasAura(66758) || icehowl->GetHealthPct() < 30.0f; // Staggered Daze or finish.
+            break;
+        case Jaraxxus:
+            if (Creature* boss = active(JaraxxusData))
+                burst = boss->GetHealthPct() < 98.0f;
+            break;
+        case FactionChampions:
+            VisitOpponents(player, owner, [&](Unit& enemy) { burst |= Champions::IsChampion(enemy); }, true);
+            VisitOpponents(player, player, [&](Unit& enemy) { burst |= Champions::IsChampion(enemy); }, true);
+            break;
+        case TwinValkyr:
+            for (uint32 data : { LightbaneData, DarkbaneData })
+                if (Creature* boss = active(data))
+                    burst |= HasEncounterAura(*boss, 65858) || HasEncounterAura(*boss, 65874) ||
+                        boss->GetHealthPct() < 35.0f;
+            break;
+        case Anubarak:
+            if (Creature* boss = active(AnubarakData))
+                burst = HasEncounterAura(*boss, AnubarakStrategy::Swarm) ||
+                    HasEncounterAura(player, AnubarakStrategy::Swarm);
+            break;
+    }
+    if (!burst)
+        return;
+
+    uint32 nearby = 0;
+    uint32 eligible = 0;
+    VisitHealingParty(player, owner, [&](Player& ally)
+    {
+        if (!player.IsWithinDistInMap(&ally, 30.0f))
+            return;
+        ++nearby;
+        if (!ally.HasAura(Exhaustion) && !ally.HasAura(Sated))
+            ++eligible;
+    });
+    if (eligible >= 2 && eligible * 2 >= nearby)
+    {
+        plan.PrioritySpell = spell;
+        plan.ActionTarget = &player;
+    }
 }
 
 constexpr uint32 OnyxiaData = 0;
@@ -13309,6 +13379,7 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
             if (instance->GetBossState(strategy.Boss) == IN_PROGRESS)
             {
                 strategy.Plan(player, owner, build, plan);
+                PlanTrialShamanHaste(player, owner, *instance, strategy.Boss, plan);
                 if (build.Role == BotRole::Tank && strategy.Boss != Anubarak)
                 {
                     state.Encounter.ArenaTank = true;
@@ -13470,6 +13541,13 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
         return;
 
     CombatBehavior const& behavior = GetCombatBehavior(build, duel);
+    if (target->GetEntry() == AnubarakFrostSphere && player.GetMapId() == MAP_TRIAL_OF_THE_CRUSADER &&
+        player.GetMap()->IsHeroic() && state.Encounter.Target != targetGuid)
+    {
+        if (player.GetVictim() == target)
+            player.AttackStop();
+        return;
+    }
     if (state.Encounter.ArenaTank && Worms::ArenaCenter.GetExactDist2d(target) > Worms::ArenaRadius)
     {
         MotionMaster* motion = player.GetMotionMaster();
