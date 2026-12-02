@@ -41,6 +41,65 @@ AzerothCore is a C++ MMORPG server emulator for World of Warcraft 3.3.5a (WotLK)
 External modules live in `modules/`, each a subdir with its own `CMakeLists.txt`. Disable with
 `-DDISABLED_AC_MODULES="mod1;mod2"`. See `modules/how_to_make_a_module.md`.
 
+## PlayerBots 开发交接
+
+### 仓库与提交约定
+
+- 当前工作是 WotLK 3.3.5a 服务端陪玩 BOT。服务端仓库为 `ForeverZero/azerothcore-wotlk`，开发分支为
+  `PlayerBots`，推送目标为 `origin/PlayerBots`。外层 `CODEX_AzerothCore/` 是工作目录，Git 命令在对应仓库内执行。
+- 每次开发完成都要提交并推送。开始前看 `git status --short --branch` 和 `git log -10 --oneline`，
+  只暂存本次任务涉及的改动。服务端用 `git push origin PlayerBots`，推送后核对远端分支的提交。
+- `../zero-playerbots/` 是客户端插件的独立仓库 `ForeverZero/zero-playerbots`，分支为 `main`。
+  入口为 `ZeroPlayerBots/ZeroPlayerBots.lua`，面板通过 `/zpb` 打开并发送服务端 `.pb` 命令。
+  涉及命令的改动应检查插件兼容性。若需修改插件，在该仓库单独提交并推送到 `origin/main`。
+
+### 代码入口与已实现行为
+
+| 位置 | 用途 |
+| --- | --- |
+| `modules/mod-playerbots/src/PlayerBotsCommands.cpp` | `Addmod_playerbotsScripts()` 注册命令和钩子。负责召唤、初始化、跟随、队伍与 LFG 生命周期、战斗更新调度和倍率配置。 |
+| `modules/mod-playerbots/src/PlayerBotSupport.cpp` / `.h` | 职业与专精战斗、宠物、增益、复活及副本机制。`UpdateEncounterVehicle()` 和 `UpdateEncounter()` 优先处理机制，再进入常规 `UpdateCombat()`。 |
+| `modules/mod-playerbots/src/PlayerBotTalents.h`、`PlayerBotEquipment.h` | 专精天赋配装。装备模板覆盖 31 种专精与职责组合，等级为 1 及 5–80 每 5 级。生成器为 `modules/mod-playerbots/tools/generate_equipment.py`，读取世界 SQL 和 3.3.5a DBC。 |
+| `modules/mod-playerbots/conf/mod_playerbots.conf.dist`、模块 `README.md` | 配置默认值及玩家侧操作说明。 |
+| `src/server/game/` | BOT 依赖的核心支持分布在 `Entities/Player/`、`Server/WorldSession.*`、`Groups/`、`DungeonFinding/` 等。法力消耗从 `Spells/SpellInfo.cpp` 经 `UnitScript` 钩子进入模块。 |
+
+- 服务端命令是 `.pb add class <职业>`、`.pb add role <tank/healer/dps>`、`.pb init` 和
+  `.pb role set <tank/healer/dps>`。召唤时同步等级、技能、天赋和装备并恢复资源。选中自己的 BOT 时
+  `.pb init` 只处理该 BOT，无目标时处理自己召唤的 BOT。满小队继续召唤可转为团队。
+- BOT 使用临时 `Player`、会话和队伍成员记录。生命周期与召唤者和队伍绑定，角色资料和临时队伍记录应
+  保持在内存。LFG 自动选择 BOT 职责并确认匹配，支持随召唤者进出副本和恢复原队伍。
+- 常规行为涵盖跟随、战斗、增益、进食饮水、职责与专精技能、宠物、复活、决斗和放弃拾取掷骰。
+  PVE 伤害倍率仅面向注册 BOT 及其宠物对合格生物的伤害。`PlayerBots.DamageMultiplier.Level.<level>`
+  默认 1–79 级为 `1.0`，80 级及以上使用默认 `1.5` 的 80 级设置。`PlayerBots.Healer.ManaCostMultiplier`
+  默认 `0.5`，按注册 BOT 的当前治疗职责生效。两者支持重载配置。
+- `UpdateEncounter()` 按地图和遭遇状态分派策略，可覆盖目标、移动、施法和暂停常规战斗。
+  当前有十字军试炼、奥妮克希亚、阿尔卡冯的宝库、纳克萨玛斯、黑曜石圣殿、永恒之眼、奥杜尔和
+  冰冠堡垒策略。载具逻辑参考 `UpdateEncounterVehicle()`。处理首领问题时同时追踪对应 `src/server/scripts/`
+  中的首领脚本、难度分支，以及机制移动与职业战斗的优先级。
+
+### 截至 2026-12-02 的进度
+
+| 提交 | 内容 |
+| --- | --- |
+| `e2daf93` | 修复诺森德猛兽阶段重叠时戈莫克的穿刺换坦。更新本文档前的服务端分支基线。 |
+| `f7e5626`、`eb08e93` | 处理恐磷和酸喉的喷射、扫吐与胆汁，补充十字军试炼英雄机制和治疗法力倍率。 |
+| `be95ff2` | 将 BOT 输出倍率改为逐等级独立配置。 |
+| `b329ac0`、`1d54fb1`、`c30a4eb` | 阿努巴拉克冻土引刺、掘地者拉上冻土，以及阵营冠军生存策略。 |
+| `5cf1c7a`、`7bc56dd`、`53a82c9` | 巫妖王各难度、冰冠堡垒前序首领及尤格萨隆各阶段和守护者组合。 |
+| `83efa37`（客户端） | 面板加入按职责召唤按钮。 |
+
+交接时服务端工作区已有未提交修改，涉及 `PlayerBotSupport.cpp` 与核心 `Movement/` 下的五个文件。
+内容涉及恐磷和酸喉的坦克承伤、优先治疗、防御技能以及移动中保持朝向。以 `git status` 和 `git diff`
+确认后续状态。此处的提交和代码记录只表明实现范围，实战结果需要对应难度的游戏日志或复测确认。
+
+### 本地定位
+
+- `../azerothcore-wotlk-build/` 是现有 Windows CMake 目录，已配置 Visual Studio 18 2026，模块和脚本
+  使用静态链接。当前服务端配置为 `RelWithDebInfo`，目标是 `worldserver`。按本文件开头的构建规则操作。
+- `../azerothcore-wotlk-build/bin/RelWithDebInfo/` 下可找 `worldserver.exe`、`configs/`、`logs/` 与
+  `Crashes/`。`../CODEX_WORK/` 有既有排查资料。`mod-ale`、`mod-learn-spells` 与
+  `mod-npc-talent-template` 是本地额外模块，当前服务端仓库忽略这些目录。
+
 ## Persisting lessons
 
 When a user correction reveals a lesson that generalizes, offer to persist it into these docs (placement per
