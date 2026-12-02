@@ -116,6 +116,7 @@ namespace Movement
 
         [[nodiscard]] uint32 GetId() const { return m_Id; }
         [[nodiscard]] bool Finalized() const { return splineflags.done; }
+        [[nodiscard]] bool IsOrientationFixed() const { return splineflags.orientationFixed; }
         [[nodiscard]] bool isCyclic() const { return splineflags.cyclic; }
         [[nodiscard]] bool isFalling() const { return splineflags.falling; }
         [[nodiscard]] bool isBoarding() const { return splineflags.transportEnter || splineflags.transportExit; }

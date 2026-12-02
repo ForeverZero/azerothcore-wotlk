@@ -29,9 +29,12 @@ class PointMovementGenerator : public MovementGeneratorMedium< T, PointMovementG
 public:
     PointMovementGenerator(uint32 _id, float _x, float _y, float _z, ForcedMovement forcedMovement, float _speed = 0.0f,
         float orientation = 0.0f, Movement::PointsArray const* _path = nullptr, bool generatePath = false, bool forceDestination = false,
-        std::optional<AnimTier> animTier = std::nullopt, ObjectGuid chargeTargetGUID = ObjectGuid::Empty, bool reverseOrientation = false)
-        : id(_id), i_x(_x), i_y(_y), i_z(_z), speed(_speed), i_orientation(orientation), _generatePath(generatePath), _forceDestination(forceDestination), _reverseOrientation(reverseOrientation),
-        _chargeTargetGUID(chargeTargetGUID), _forcedMovement(forcedMovement), _animTier(animTier)
+        std::optional<AnimTier> animTier = std::nullopt, ObjectGuid chargeTargetGUID = ObjectGuid::Empty,
+        bool reverseOrientation = false, bool fixedFacing = false)
+        : id(_id), i_x(_x), i_y(_y), i_z(_z), speed(_speed), i_orientation(orientation),
+        _generatePath(generatePath), _forceDestination(forceDestination), _reverseOrientation(reverseOrientation),
+        _fixedFacing(fixedFacing), _chargeTargetGUID(chargeTargetGUID), _forcedMovement(forcedMovement),
+        _animTier(animTier)
     {
         if (_path)
             m_precomputedPath = *_path;
@@ -63,6 +66,7 @@ private:
     bool _generatePath;
     bool _forceDestination;
     bool _reverseOrientation;
+    bool _fixedFacing;
     ObjectGuid _chargeTargetGUID;
     ForcedMovement _forcedMovement;
     std::optional<AnimTier> _animTier;

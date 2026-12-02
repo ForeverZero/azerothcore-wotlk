@@ -63,7 +63,8 @@ namespace Movement
 
         // corrent first vertex
         args.path[0] = real_position;
-        args.initialOrientation = real_position.orientation;
+        args.initialOrientation = args.flags.orientationFixed && args.flags.final_angle
+            ? args.facing.angle : real_position.orientation;
         move_spline.onTransport = transport;
 
         uint32 moveFlags = unit->m_movementInfo.GetMovementFlags();

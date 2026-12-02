@@ -3559,6 +3559,7 @@ struct EncounterPlan
     std::optional<Position> JumpTo;
     std::optional<EncounterMovementBounds> MovementBounds;
     std::optional<float> FaceDirection;
+    Unit const* FaceWhileMoving = nullptr;
 };
 
 void AddCircle(std::vector<GroundHazard>& hazards, Position const& position, float radius, ObjectGuid source = {})
@@ -3732,7 +3733,10 @@ bool MoveForEncounter(Player& player, BotCombatState& state, EncounterPlan const
 
     bool const movingForMechanic = state.MechanicDestination &&
         motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == POINT_MOTION_TYPE && !player.movespline->Finalized();
-    if (movingForMechanic && HazardClearance(*state.MechanicDestination, plan.Hazards) >= 0.0f &&
+    bool const facingSafe = !plan.FaceWhileMoving ||
+        (player.movespline->IsOrientationFixed() &&
+         player.HasInArc(float(M_PI) * 0.7f, plan.FaceWhileMoving));
+    if (movingForMechanic && facingSafe && HazardClearance(*state.MechanicDestination, plan.Hazards) >= 0.0f &&
         (!plan.MovementBounds || plan.MovementBounds->Contains(*state.MechanicDestination)) &&
         (!plan.MoveTo || plan.MoveTo->GetExactDist2d(*state.MechanicDestination) < 4.0f))
         return true;
@@ -3760,7 +3764,13 @@ bool MoveForEncounter(Player& player, BotCombatState& state, EncounterPlan const
     if (plan.Fly)
         motion->MovePoint(CombatPositionPoint, *destination, FORCED_MOVEMENT_FLY, 0.0f, false, true, AnimTier::Fly);
     else
-        motion->MovePoint(CombatPositionPoint, *destination, FORCED_MOVEMENT_RUN, 0.0f, true, false);
+    {
+        if (plan.FaceWhileMoving)
+            destination->SetOrientation(player.GetAbsoluteAngle(plan.FaceWhileMoving));
+
+        motion->MovePoint(CombatPositionPoint, *destination, FORCED_MOVEMENT_RUN, 0.0f, true, false,
+            std::nullopt, plan.FaceWhileMoving != nullptr);
+    }
 
     return true;
 }
@@ -4004,13 +4014,146 @@ namespace Worms
 {
 constexpr uint32 Acidmaw = 35144, Dreadscale = 34799;
 constexpr uint32 MobileAcidmaw = 29816, MobileDreadscale = 24564, BurrowMarker = 35226;
-constexpr uint32 AcidSpew = 66818, MoltenSpew = 66821;
+constexpr uint32 AcidSpew = 66818, MoltenSpew = 66821, Enrage = 68335;
 constexpr float SplashSpacing = 12.0f;
 Position const ArenaCenter{ 563.672974f, 139.571f, 393.837006f };
 
 bool IsMobile(Creature const& worm)
 {
     return worm.GetDisplayId() == MobileAcidmaw || worm.GetDisplayId() == MobileDreadscale;
+}
+
+struct TankPressure
+{
+    Creature* Attacker = nullptr;
+    uint32 Attackers = 0;
+    bool Enraged = false;
+};
+
+TankPressure PressureOn(Unit const& victim, std::vector<Creature*> const& exposed)
+{
+    TankPressure pressure;
+    for (Creature* worm : exposed)
+    {
+        if (worm->GetVictim() != &victim)
+            continue;
+
+        ++pressure.Attackers;
+        bool const enraged = HasEncounterAura(*worm, Enrage);
+        if (!pressure.Attacker || (IsMobile(*worm) && !IsMobile(*pressure.Attacker)) ||
+            (IsMobile(*worm) == IsMobile(*pressure.Attacker) && enraged && !pressure.Enraged))
+            pressure.Attacker = worm;
+
+        pressure.Enraged |= enraged;
+    }
+    return pressure;
+}
+
+bool SetUrgentSpell(Player& player, Unit& target, EncounterPlan& plan, uint32 spell)
+{
+    if (plan.UrgentAction || !spell || !ReadySpell(player, spell) || target.GetAuraOfRankedSpell(spell))
+        return false;
+
+    plan.PrioritySpell = spell;
+    plan.ActionTarget = &target;
+    plan.UrgentAction = true;
+    return true;
+}
+
+void ProtectTank(Player& player, TankPressure pressure, EncounterPlan& plan)
+{
+    if (!pressure.Attacker)
+        return;
+
+    plan.FaceWhileMoving = pressure.Attacker;
+    if (player.IsWithinMeleeRange(pressure.Attacker) && !player.HasInArc(float(M_PI) * 0.7f, pressure.Attacker))
+        plan.FaceDirection = player.GetAbsoluteAngle(pressure.Attacker);
+
+    if (plan.UrgentAction)
+        return;
+
+    float const health = player.GetHealthPct();
+    bool const underBurst = pressure.Enraged || pressure.Attackers > 1;
+    bool const protectedNow = player.HasAura(ShieldWall) || player.HasAura(DivineProtection) ||
+        player.HasAura(Barkskin) || player.HasAura(IceboundFortitude);
+    if (!protectedNow && health < (underBurst ? 85.0f : 64.0f))
+    {
+        uint32 cooldown = 0;
+        switch (player.getClass())
+        {
+            case CLASS_WARRIOR: cooldown = player.GetShield(true) ? ShieldWall : 0; break;
+            case CLASS_PALADIN: cooldown = player.HasAura(Forbearance) ? 0 : DivineProtection; break;
+            case CLASS_DRUID: cooldown = Barkskin; break;
+            case CLASS_DEATH_KNIGHT: cooldown = IceboundFortitude; break;
+            default: break;
+        }
+        if (SetUrgentSpell(player, player, plan, cooldown))
+            return;
+    }
+
+    if (health < 44.0f)
+    {
+        uint32 emergency = 0;
+        switch (player.getClass())
+        {
+            case CLASS_WARRIOR: emergency = LastStand; break;
+            case CLASS_PALADIN: emergency = player.HasAura(Forbearance) ? 0 : LayOnHands; break;
+            case CLASS_DRUID: emergency = SurvivalInstincts; break;
+            case CLASS_DEATH_KNIGHT:
+                emergency = ReadySpell(player, VampiricBlood) ? VampiricBlood : RuneTap;
+                break;
+            default: break;
+        }
+        if (SetUrgentSpell(player, player, plan, emergency))
+            return;
+    }
+
+    if (IsMobile(*pressure.Attacker) && player.GetShield(true))
+    {
+        if (player.getClass() == CLASS_WARRIOR)
+            SetUrgentSpell(player, player, plan, ShieldBlock);
+        else if (player.getClass() == CLASS_PALADIN)
+            SetUrgentSpell(player, player, plan, HolyShield);
+    }
+}
+
+Unit* SelectWormHealingTarget(Player& player, Player& owner, Creature const* gormok,
+    std::vector<Creature*> const& exposed, EncounterPlan& plan)
+{
+    Unit* target = SelectBeastsHealingTarget(player, owner, gormok);
+    float best = target ? 100.0f - target->GetHealthPct() : 0.0f;
+    TankPressure targeted;
+    VisitHealingParty(player, owner, [&](Player& ally)
+    {
+        TankPressure const pressure = PressureOn(ally, exposed);
+        if (!pressure.Attacker || ally.GetHealthPct() >= 95.0f)
+            return;
+
+        bool const reachable = player.IsWithinDistInMap(&ally, 38.0f) && player.IsWithinLOSInMap(&ally);
+        float const score = 100.0f - ally.GetHealthPct() + 12.0f * float(pressure.Attackers) +
+            (pressure.Enraged ? 12.0f : 0.0f) - (reachable ? 0.0f : 18.0f);
+        if (score > best)
+        {
+            target = &ally;
+            best = score;
+            targeted = pressure;
+        }
+    });
+
+    if (!target || !targeted.Attacker || target->GetHealthPct() >= (targeted.Enraged ? 65.0f : 52.0f) ||
+        !player.IsWithinDistInMap(target, 38.0f) || !player.IsWithinLOSInMap(target) ||
+        target->HasAura(PainSuppression) || target->HasAura(GuardianSpirit) || target->HasAura(6940))
+        return target;
+
+    if (player.getClass() == CLASS_PRIEST)
+    {
+        if (!SetUrgentSpell(player, *target, plan, PainSuppression))
+            SetUrgentSpell(player, *target, plan, GuardianSpirit);
+    }
+    else if (player.getClass() == CLASS_PALADIN && target != &player && player.GetHealthPct() > 75.0f)
+        SetUrgentSpell(player, *target, plan, 6940); // Hand of Sacrifice.
+
+    return target;
 }
 
 Unit* SprayTarget(Creature const& worm)
@@ -4108,8 +4251,13 @@ void PlanTankPosition(Player& player, Creature& worm, EncounterPlan& plan,
     float const angle = worm.GetAbsoluteAngle(player.GetPosition());
     bool const isolated = RoomAt(player, members, SplashSpacing) >= 11.0f;
     bool const safe = HazardClearance(worm, plan.Hazards) >= 0.0f;
-    if (safe && isolated && player.IsWithinMeleeRange(&worm) &&
-        std::cos(angle - outward) > 0.25f)
+    if (safe && player.IsWithinMeleeRange(&worm) && plan.FaceWhileMoving && player.GetHealthPct() < 76.0f &&
+        HazardClearance(player, plan.Hazards) >= 0.0f)
+    {
+        StopPointMovement(player);
+        return;
+    }
+    if (safe && isolated && player.IsWithinMeleeRange(&worm) && std::cos(angle - outward) > 0.25f)
         return;
 
     float const reach = std::max(3.0f, worm.GetMeleeRange(&player) - 0.8f);
@@ -4149,6 +4297,20 @@ bool Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
     bool const tank = build.Role == BotRole::Tank;
     bool const healer = build.Role == BotRole::Healer;
     bool const melee = GetCombatBehavior(build).Style == CombatStyle::Melee;
+    bool const heroic = player.GetMap()->IsHeroic();
+    if (heroic && tank)
+        ProtectTank(player, PressureOn(player, exposed), plan);
+
+    Unit* healTarget = nullptr;
+    if (healer)
+        healTarget = heroic ? SelectWormHealingTarget(player, owner, gormok, exposed, plan)
+                            : SelectBeastsHealingTarget(player, owner, gormok);
+
+    // Both worms enrage on their partner's death. Avoid leaving the survivor at high health.
+    if (heroic && build.Role == BotRole::Dps && exposed.size() == 2 && exposed.front()->GetHealthPct() <= 15.0f &&
+        exposed.back()->GetHealthPct() > 25.0f)
+        std::swap(exposed.front(), exposed.back());
+
     Creature* focus = snobold && !melee ? snobold : exposed.empty() ? nullptr : exposed.front();
     std::vector<Player const*> members;
     VisitHealingParty(player, owner, [&](Player& ally)
@@ -4188,6 +4350,14 @@ bool Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
                 std::erase(tanks, current->ToPlayer());
         }
 
+        if (heroic && worms.size() == 2 && worms.front()->GetVictim() &&
+            worms.front()->GetVictim() == worms.back()->GetVictim())
+        {
+            // Keep the stationary worm on the shared victim. The free tank taunts the melee attacker.
+            if (IsMobile(*worms.front()))
+                std::swap(worms.front(), worms.back());
+        }
+
         std::vector<Unit*> targets(worms.begin(), worms.end());
         if (Creature* other = instance.GetCreature(IcehowlData);
             other && other->IsInCombat() && CanAttack(player, *other))
@@ -4217,7 +4387,7 @@ bool Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
         }
         if (healer && !plan.MoveTo)
         {
-            plan.Target = SelectBeastsHealingTarget(player, owner, gormok);
+            plan.Target = healTarget;
             plan.Hold = !plan.Target;
         }
         return true;
@@ -4244,7 +4414,7 @@ bool Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
         }
         else
         {
-            plan.Target = healer ? SelectBeastsHealingTarget(player, owner, gormok) : focus;
+            plan.Target = healer ? healTarget : focus;
             plan.Hold = !plan.Target;
         }
         return true;
@@ -4268,10 +4438,15 @@ bool Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
         return true;
     }
 
-    if (healer)
-        plan.Target = SelectBeastsHealingTarget(player, owner, gormok);
-    else
-        plan.Target = focus;
+    plan.Target = healer ? healTarget : focus;
+    if (heroic && healer && healTarget && healTarget->GetHealthPct() < 88.0f && PressureOn(*healTarget, exposed).Attacker &&
+        HazardClearance(player, plan.Hazards) >= 0.0f &&
+        player.IsWithinDistInMap(healTarget, 38.0f) && player.IsWithinLOSInMap(healTarget))
+    {
+        // Finish healing from here. MoveForEncounter can still evacuate real hazards.
+        StopPointMovement(player);
+        return true;
+    }
 
     // Give each player a different preferred direction, even when they start stacked.
     auto const slot = std::ranges::count_if(members, [&](Player const* member)

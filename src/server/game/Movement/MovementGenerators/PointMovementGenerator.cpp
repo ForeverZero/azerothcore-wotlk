@@ -98,10 +98,14 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
     else if (_forcedMovement == FORCED_MOVEMENT_RUN)
         init.SetWalk(false);
 
-    if (i_orientation > 0.0f)
+    if (_fixedFacing)
     {
-        init.SetFacing(i_orientation);
+        unit->SetOrientation(i_orientation);
+        init.SetOrientationFixed(true);
     }
+
+    if (_fixedFacing || i_orientation > 0.0f)
+        init.SetFacing(i_orientation);
 
     if (_animTier)
         init.SetAnimation(*_animTier);
@@ -235,7 +239,13 @@ bool PointMovementGenerator<T>::DoUpdate(T* unit, uint32 diff)
         if (_animTier)
             init.SetAnimation(*_animTier);
 
-        if (i_orientation > 0.0f)
+        if (_fixedFacing)
+        {
+            unit->SetOrientation(i_orientation);
+            init.SetOrientationFixed(true);
+        }
+
+        if (_fixedFacing || i_orientation > 0.0f)
             init.SetFacing(i_orientation);
 
         init.Launch();
