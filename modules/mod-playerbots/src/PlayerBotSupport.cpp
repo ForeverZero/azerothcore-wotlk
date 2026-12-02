@@ -3216,7 +3216,6 @@ bool PrepareHunterPet(Player& player, uint32& entry)
 
 namespace
 {
-constexpr uint32 Rebirth = 20484;
 constexpr uint32 Reincarnation = 20608;
 constexpr uint32 ReincarnationResurrection = 21169;
 constexpr uint32 Ankh = 17030;
@@ -3342,9 +3341,9 @@ bool PrepareSoulstone(Player& player)
            player.CastSpell(&player, create, false) == SPELL_CAST_OK;
 }
 
-bool ResurrectNearbyParty(Player& player, bool battle)
+bool ResurrectNearbyParty(Player& player, bool battle, bool grantRebirth)
 {
-    if (battle && player.getClass() != CLASS_DRUID)
+    if (battle && !grantRebirth && player.getClass() != CLASS_DRUID)
         return false;
 
     if (battle)
@@ -3364,6 +3363,20 @@ bool ResurrectNearbyParty(Player& player, bool battle)
 
     Group const* group = player.GetGroup();
     SpellInfo const* spell = group ? ReadySpell(player, first) : nullptr;
+    if (group && battle && grantRebirth)
+    {
+        spell = sSpellMgr->GetSpellInfo(Rebirth);
+        for (uint32 rank = sSpellMgr->GetNextSpellInChain(Rebirth); rank; rank = sSpellMgr->GetNextSpellInChain(rank))
+        {
+            SpellInfo const* next = sSpellMgr->GetSpellInfo(rank);
+            if (!next || next->SpellLevel > player.GetLevel())
+                break;
+            spell = next;
+        }
+        if (!spell || player.HasSpellCooldown(Rebirth) || player.HasSpellCooldown(spell->Id) ||
+            player.GetGlobalCooldownMgr().HasGlobalCooldown(spell))
+            return false;
+    }
     if (!spell || player.IsNonMeleeSpellCast(false) || NearbyPartyInCombat(player) != battle ||
         (battle && !player.getAttackers().empty() && ResurrectionRolePriority(player) == 1) ||
         int32(player.GetPower(POWER_MANA)) < spell->CalcPowerCost(&player, spell->GetSchoolMask()))
@@ -3506,7 +3519,7 @@ struct GroundHazard
         {
             float const distance = std::hypot(x, y);
             float const angle = std::abs(std::atan2(dx * y - dy * x, dx * x + dy * y));
-            return std::max(distance - Radius, distance * std::sin(angle - ConeHalfAngle));
+            return std::max(distance - Radius, distance * std::sin(angle - ConeHalfAngle)) - 1.0f;
         }
 
         float const length = dx * dx + dy * dy;
@@ -3560,6 +3573,7 @@ struct EncounterPlan
     std::optional<EncounterMovementBounds> MovementBounds;
     std::optional<float> FaceDirection;
     Unit const* FaceWhileMoving = nullptr;
+    bool CheckHazardRoute = false;
 };
 
 void AddCircle(std::vector<GroundHazard>& hazards, Position const& position, float radius, ObjectGuid source = {})
@@ -3674,8 +3688,23 @@ float HazardClearance(Position const& position, std::vector<GroundHazard> const&
     return clearance;
 }
 
+bool RouteAvoidsHazards(Position const& from, Position const& to, std::vector<GroundHazard> const& hazards)
+{
+    float const distance = from.GetExactDist2d(to);
+    float const minimum = std::min(0.0f, HazardClearance(from, hazards));
+    for (float step = 2.0f; step < distance; step += 2.0f)
+    {
+        float const t = step / distance;
+        Position sample(std::lerp(from.GetPositionX(), to.GetPositionX(), t),
+            std::lerp(from.GetPositionY(), to.GetPositionY(), t), from.GetPositionZ());
+        if (HazardClearance(sample, hazards) < minimum)
+            return false;
+    }
+    return true;
+}
+
 std::optional<Position> EscapeHazards(WorldObject& player, std::vector<GroundHazard> const& hazards,
-    float margin = 0.0f, EncounterMovementBounds const* bounds = nullptr)
+    float margin = 0.0f, EncounterMovementBounds const* bounds = nullptr, bool checkRoute = false)
 {
     Position const& origin = player.GetPosition();
     float const current = HazardClearance(origin, hazards);
@@ -3689,7 +3718,7 @@ std::optional<Position> EscapeHazards(WorldObject& player, std::vector<GroundHaz
             player.MovePositionToFirstCollision(candidate, distance, float(step) * float(M_PI) / 8.0f);
             float const travelled = origin.GetExactDist2d(candidate);
             if (travelled < 2.0f || std::abs(candidate.GetPositionZ() - origin.GetPositionZ()) > 3.0f ||
-                (bounds && !bounds->Contains(candidate)))
+                (bounds && !bounds->Contains(candidate)) || (checkRoute && !RouteAvoidsHazards(origin, candidate, hazards)))
                 continue;
 
             float const clearance = HazardClearance(candidate, hazards) - margin;
@@ -3737,19 +3766,22 @@ bool MoveForEncounter(Player& player, BotCombatState& state, EncounterPlan const
         (player.movespline->IsOrientationFixed() &&
          player.HasInArc(float(M_PI) * 0.7f, plan.FaceWhileMoving));
     if (movingForMechanic && facingSafe && HazardClearance(*state.MechanicDestination, plan.Hazards) >= 0.0f &&
+        (!plan.CheckHazardRoute || RouteAvoidsHazards(player, *state.MechanicDestination, plan.Hazards)) &&
         (!plan.MovementBounds || plan.MovementBounds->Contains(*state.MechanicDestination)) &&
         (!plan.MoveTo || plan.MoveTo->GetExactDist2d(*state.MechanicDestination) < 4.0f))
         return true;
 
     bool const unsafe = HazardClearance(player.GetPosition(), plan.Hazards) < 0.0f;
     auto destination = unsafe
-        ? EscapeHazards(player, plan.Hazards, 0.0f, plan.MovementBounds ? &*plan.MovementBounds : nullptr)
+        ? EscapeHazards(player, plan.Hazards, plan.CheckHazardRoute ? 2.0f : 0.0f,
+            plan.MovementBounds ? &*plan.MovementBounds : nullptr, plan.CheckHazardRoute)
         : plan.MoveTo;
     if (!destination && unsafe && plan.MovementBounds && plan.MoveTo &&
         HazardClearance(*plan.MoveTo, plan.Hazards) >= 0.0f)
         destination = plan.MoveTo;
 
-    if (!destination || (plan.MovementBounds && !plan.MovementBounds->Contains(*destination)) ||
+    if (!destination || (plan.CheckHazardRoute && !RouteAvoidsHazards(player, *destination, plan.Hazards)) ||
+        (plan.MovementBounds && !plan.MovementBounds->Contains(*destination)) ||
         (!unsafe && HazardClearance(*destination, plan.Hazards) < 0.0f))
     {
         state.MechanicDestination.reset();
@@ -3993,6 +4025,7 @@ bool PlanToxinCleanse(Player& player, Player& owner, EncounterPlan& plan)
         player.MovePositionToFirstCollision(point, step, bearing + turn);
         float const remaining = point.GetExactDist2d(partner);
         if (remaining + 0.5f >= distance || HazardClearance(point, plan.Hazards) < 0.0f ||
+            (plan.CheckHazardRoute && !RouteAvoidsHazards(player, point, plan.Hazards)) ||
             (plan.MovementBounds && !plan.MovementBounds->Contains(point)))
             continue;
 
@@ -4017,6 +4050,7 @@ constexpr uint32 MobileAcidmaw = 29816, MobileDreadscale = 24564, BurrowMarker =
 constexpr uint32 AcidSpew = 66818, MoltenSpew = 66821, Enrage = 68335;
 constexpr float SplashSpacing = 12.0f;
 Position const ArenaCenter{ 563.672974f, 139.571f, 393.837006f };
+constexpr float ArenaRadius = 43.0f;
 
 bool IsMobile(Creature const& worm)
 {
@@ -4194,7 +4228,7 @@ std::optional<Position> FindSpot(Player& player, EncounterPlan const& plan, Posi
                 continue;
 
             float const score = 4.0f * room - player.GetExactDist2d(point) - std::abs(float(step)) * 1.8f;
-            if (score <= bestScore)
+            if (score <= bestScore || !RouteAvoidsHazards(player, point, plan.Hazards))
                 continue;
 
             float const z = player.GetMapHeight(x, y, center.GetPositionZ() + 3.0f);
@@ -4231,14 +4265,31 @@ void AddWormHazards(Player& player, Creature& worm, EncounterPlan& plan, bool& s
     }
 
     Unit const* victim = worm.GetVictim();
-    if (!victim || victim == &player || !IsMobile(worm))
+    if (!IsMobile(worm))
         return;
 
-    bool const spewing = HasEncounterAura(worm, AcidSpew) || HasEncounterAura(worm, MoltenSpew);
-    float const facing = spewing ? worm.GetOrientation() : worm.GetAbsoluteAngle(victim);
-    Position const end(worm.GetPositionX() + std::cos(facing), worm.GetPositionY() + std::sin(facing),
-        worm.GetPositionZ());
-    plan.Hazards.push_back({ worm.GetPosition(), end, 57.0f, worm.GetGUID(), false, 0.32f });
+    auto castsSpew = [&](CurrentSpellTypes slot)
+    {
+        Spell const* cast = worm.GetCurrentSpell(slot);
+        if (!cast || cast->getState() == SPELL_STATE_FINISHED)
+            return false;
+        uint32 const id = cast->GetSpellInfo()->Id;
+        return id == sSpellMgr->GetSpellIdForDifficulty(AcidSpew, &worm) ||
+            id == sSpellMgr->GetSpellIdForDifficulty(MoltenSpew, &worm);
+    };
+    bool const spewing = castsSpew(CURRENT_GENERIC_SPELL) || castsSpew(CURRENT_CHANNELED_SPELL) ||
+        HasEncounterAura(worm, AcidSpew) || HasEncounterAura(worm, MoltenSpew);
+    if (victim == &player && !spewing)
+        return;
+    auto addFront = [&](float facing)
+    {
+        Position const end(worm.GetPositionX() + std::cos(facing), worm.GetPositionY() + std::sin(facing),
+            worm.GetPositionZ());
+        plan.Hazards.push_back({ worm.GetPosition(), end, 57.0f, worm.GetGUID(), false, float(M_PI) / 3.0f });
+    };
+    addFront(worm.GetOrientation());
+    if (!spewing && victim && !worm.HasInArc(float(M_PI) / 6.0f, victim))
+        addFront(worm.GetAbsoluteAngle(victim));
 }
 
 void PlanTankPosition(Player& player, Creature& worm, EncounterPlan& plan,
@@ -4291,7 +4342,8 @@ bool Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
     if (worms.empty())
         return false;
 
-    plan.MovementBounds = EncounterMovementBounds{ ArenaCenter, 43.0f };
+    plan.MovementBounds = EncounterMovementBounds{ ArenaCenter, ArenaRadius };
+    plan.CheckHazardRoute = true;
     plan.ControlsPosition = true;
     bool const bile = HasEncounterAura(player, BurningBile);
     bool const tank = build.Role == BotRole::Tank;
@@ -4427,7 +4479,18 @@ bool Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
         if (assigned)
         {
             plan.Taunt = assigned->GetVictim() != &player;
-            PlanTankPosition(player, *assigned, plan, members);
+            if ((assigned->GetEntry() == Acidmaw || assigned->GetEntry() == Dreadscale) &&
+                !player.IsWithinMeleeRange(assigned) && (HazardClearance(*assigned, plan.Hazards) < 0.0f ||
+                    !RouteAvoidsHazards(player, *assigned, plan.Hazards)))
+            {
+                float const reach = std::max(3.0f, player.GetMeleeRange(assigned) - 0.8f);
+                plan.MoveTo = FindSpot(player, plan, *assigned, { reach }, members, assigned->GetAbsoluteAngle(&player));
+                plan.Hold = !plan.MoveTo;
+                if (plan.Hold && player.GetMotionMaster()->GetMotionSlotType(MOTION_SLOT_ACTIVE) == CHASE_MOTION_TYPE)
+                    player.GetMotionMaster()->MovementExpiredOnSlot(MOTION_SLOT_ACTIVE);
+            }
+            else
+                PlanTankPosition(player, *assigned, plan, members);
             if (plan.Taunt)
             {
                 plan.HoldTaunt = assigned;
@@ -4538,10 +4601,23 @@ void PlanNorthrendBeasts(Player& player, Player& owner, BotTalentBuild const& bu
                     AddCircle(plan.Hazards, creature->GetPosition(), 5.0f);
                 break;
             case SlimePoolEntry:
+            {
+                float radius = 5.0f;
                 if (AuraEffect const* growth = creature->GetAuraEffect(SlimePoolAura, EFFECT_0))
-                    AddCircle(plan.Hazards, creature->GetPosition(),
-                        std::min(20.0f, 2.0f + 0.3f * float(growth->GetTickNumber() + 1)));
+                {
+                    uint32 trigger = growth->GetSpellInfo()->Effects[EFFECT_0].TriggerSpell;
+                    if (SpellInfo const* pulse = sSpellMgr->GetSpellInfo(sSpellMgr->GetSpellIdForDifficulty(trigger, creature)))
+                        for (SpellEffectInfo const& effect : pulse->Effects)
+                            if (effect.IsEffect())
+                            {
+                                // Match aura 66882's radius scaling and allow two growth ticks to get clear.
+                                float const scale = (0.1f + 0.015f * (growth->GetTickNumber() + 2)) * 2.0f / 3.0f;
+                                radius = std::max(radius, effect.CalcRadius(creature) * scale);
+                            }
+                }
+                AddCircle(plan.Hazards, *creature, radius + player.GetCombatReach() + 2.0f);
                 break;
+            }
             case SnoboldEntry:
                 if (Spell const* cast = creature->GetCurrentSpell(CURRENT_GENERIC_SPELL);
                     cast && cast->GetSpellInfo()->Id == 66313 && cast->m_targets.GetUnitTarget())
@@ -13024,12 +13100,27 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
         { Anubarak, AnubarakStrategy::Plan },
     };
     InstanceScript* instance = player.GetInstanceScript();
+    state.Encounter.ArenaTank = false;
     if (instance && player.GetMapId() == TrialOfTheCrusader)
     {
         for (Strategy const& strategy : strategies)
             if (instance->GetBossState(strategy.Boss) == IN_PROGRESS)
             {
                 strategy.Plan(player, owner, build, plan);
+                if (build.Role == BotRole::Tank && strategy.Boss != Anubarak)
+                {
+                    state.Encounter.ArenaTank = true;
+                    plan.ControlsPosition = true;
+                    plan.MovementBounds = EncounterMovementBounds{ Worms::ArenaCenter, Worms::ArenaRadius };
+                    Position const& desired = plan.MoveTo ? *plan.MoveTo : player.GetPosition();
+                    if (!plan.MovementBounds->Contains(desired))
+                    {
+                        float const a = Worms::ArenaCenter.GetAbsoluteAngle(desired);
+                        float const r = Worms::ArenaRadius - 6.0f;
+                        plan.MoveTo = Position(Worms::ArenaCenter.GetPositionX() + r * std::cos(a),
+                            Worms::ArenaCenter.GetPositionY() + r * std::sin(a), Worms::ArenaCenter.GetPositionZ());
+                    }
+                }
                 break;
             }
     }
@@ -13177,6 +13268,18 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
         return;
 
     CombatBehavior const& behavior = GetCombatBehavior(build, duel);
+    if (state.Encounter.ArenaTank && Worms::ArenaCenter.GetExactDist2d(target) > Worms::ArenaRadius)
+    {
+        MotionMaster* motion = player.GetMotionMaster();
+        if (motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == CHASE_MOTION_TYPE)
+            motion->MovementExpiredOnSlot(MOTION_SLOT_ACTIVE);
+        if (!player.IsWithinMeleeRange(target))
+        {
+            if (target->GetVictim() != &player)
+                TauntAssignedTarget(player, *target);
+            return;
+        }
+    }
     if (behavior.Style != CombatStyle::Healing && IsUnprotectedBurrower(*target))
     {
         if (player.GetVictim() == target)
@@ -13245,10 +13348,11 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
         state.NextPositionCheck = {};
 
     MotionMaster* motion = player.GetMotionMaster();
-    bool const holdWormPosition = state.Encounter.ControlsPosition && player.GetMapId() == TrialOfTheCrusader &&
-        (target->GetEntry() == Worms::Acidmaw || target->GetEntry() == Worms::Dreadscale) &&
+    bool const holdMeleePosition = (state.Encounter.ArenaTank || (state.Encounter.ControlsPosition &&
+        player.GetMapId() == TrialOfTheCrusader &&
+        (target->GetEntry() == Worms::Acidmaw || target->GetEntry() == Worms::Dreadscale))) &&
         player.IsWithinMeleeRange(target) && player.IsWithinLOSInMap(target);
-    if (holdWormPosition)
+    if (holdMeleePosition)
     {
         if (motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == CHASE_MOTION_TYPE)
             motion->MovementExpiredOnSlot(MOTION_SLOT_ACTIVE);
@@ -13265,7 +13369,7 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
         if (useClassPosition && behavior.Position(player, owner, *target, state, now))
             return;
 
-        if (holdWormPosition || motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == CHASE_MOTION_TYPE)
+        if (holdMeleePosition || motion->GetMotionSlotType(MOTION_SLOT_ACTIVE) == CHASE_MOTION_TYPE)
             return;
 
         motion->MoveChase(target);
@@ -13273,7 +13377,7 @@ void UpdateCombat(Player& player, Player& owner, BotTalentBuild const& build, Ob
     }
 
     ObjectGuid const playerGuid = player.GetGUID();
-    if (!player.Attack(target, true) || holdWormPosition)
+    if (!player.Attack(target, true) || holdMeleePosition)
         return;
 
     if (Player* attacker = ObjectAccessor::FindPlayer(playerGuid))

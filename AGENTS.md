@@ -92,6 +92,10 @@ External modules live in `modules/`, each a subdir with its own `CMakeLists.txt`
 优先接走移动虫。机制走位时承伤坦克保持面向攻击者。实战复测关注钻地重新出现和单虫狂怒后的近战伤害，
 以及与戈莫克重叠时的穿刺换坦。
 
+双虫躲避读取毒池触发法术半径，预留生长余量，并在走向输出位或解毒搭档前检查沿途危险。
+上层竞技场四场战斗共用坦克活动半径（43 码），地下阿努巴拉克使用自己的场地策略。
+`PlayerBots.Cheats.HealerBattleResurrection` 默认开启，治疗 BOT 跨职业使用复生，成功施放后每人冷却两分钟。
+
 ### 本地定位
 
 - `../azerothcore-wotlk-build/` 是现有 Windows CMake 目录，已配置 Visual Studio 18 2026，模块和脚本

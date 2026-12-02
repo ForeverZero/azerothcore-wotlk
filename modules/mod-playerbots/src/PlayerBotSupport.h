@@ -19,6 +19,7 @@ struct BotEncounterDecision
     bool Pause = false;
     bool StopCombat = false;
     bool ControlsPosition = false;
+    bool ArenaTank = false;
 };
 
 struct BotOnyxiaState
@@ -72,7 +73,8 @@ uint32 GetRefreshmentSpell(Player const& player, bool drink);
 bool UpdateClassMode(Player& player, BotTalentBuild const& build, bool fighting, bool initializing = false);
 bool PrepareForCombat(Player& player, BotTalentBuild const& build);
 bool PrepareHunterPet(Player& player, uint32& entry);
-bool ResurrectNearbyParty(Player& player, bool battle = false);
+inline constexpr uint32 Rebirth = 20484;
+bool ResurrectNearbyParty(Player& player, bool battle = false, bool grantRebirth = false);
 bool TryBattleSelfResurrection(Player& player);
 void RestockReincarnation(Player& player);
 bool PrepareSoulstone(Player& player);

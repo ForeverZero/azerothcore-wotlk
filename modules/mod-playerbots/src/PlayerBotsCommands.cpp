@@ -16,6 +16,7 @@
  */
 
 #include "CharacterCache.h"
+#include "AllSpellScript.h"
 #include "Chat.h"
 #include "CommandScript.h"
 #include "Common.h"
@@ -79,6 +80,7 @@ namespace
 using namespace Acore::ChatCommands;
 using PlayerBots::BotRole;
 using PlayerBots::BotTalentBuild;
+std::atomic<bool> HealerBattleResurrection{true};
 
 struct ClassName
 {
@@ -1191,7 +1193,8 @@ void UpdateBotState(PlayerBot& bot, Player& player, Player* owner, TimePoint now
         }
 
         target = encounter.Target ? encounter.Target : PlayerBots::SelectCombatTarget(player, *owner, *bot.Build);
-        if (!bot.FoodSpell && !bot.DrinkSpell && PlayerBots::ResurrectNearbyParty(player, true))
+        if (!bot.FoodSpell && !bot.DrinkSpell && PlayerBots::ResurrectNearbyParty(player, true,
+            bot.Build->Role == BotRole::Healer && HealerBattleResurrection.load(std::memory_order_relaxed)))
             return;
     }
 
@@ -1671,6 +1674,26 @@ private:
     }
 };
 
+class PlayerBotsResurrection final : public AllSpellScript
+{
+public:
+    PlayerBotsResurrection() : AllSpellScript("PlayerBotsResurrection", { ALLSPELLHOOK_ON_CAST }) { }
+
+    void OnSpellCast(Spell*, Unit* caster, SpellInfo const* spell, bool) override
+    {
+        if (!caster || !caster->IsPlayer() || !HealerBattleResurrection.load(std::memory_order_relaxed) ||
+            sSpellMgr->GetFirstSpellInChain(spell->Id) != PlayerBots::Rebirth)
+            return;
+        Player* player = caster->ToPlayer();
+        if (RegisteredBotRole(*player) == BotRole::Healer)
+        {
+            player->AddSpellCooldown(spell->Id, 0, 120000);
+            if (spell->Id != PlayerBots::Rebirth)
+                player->AddSpellCooldown(PlayerBots::Rebirth, 0, 120000);
+        }
+    }
+};
+
 class PlayerBotsWorldEvents final : public WorldScript
 {
 public:
@@ -1679,6 +1702,8 @@ public:
 
     void OnAfterConfigLoad(bool) override
     {
+        HealerBattleResurrection.store(sConfigMgr->GetOption<bool>("PlayerBots.Cheats.HealerBattleResurrection", true),
+            std::memory_order_relaxed);
         for (uint32 level = 1; level <= MaxBotDamageLevel; ++level)
         {
             std::string const key = "PlayerBots.DamageMultiplier.Level." + std::to_string(level);
@@ -2001,5 +2026,6 @@ void Addmod_playerbotsScripts()
     new PlayerBotsOwnerEvents();
     new PlayerBotsGroupEvents();
     new PlayerBotsCombatModifiers();
+    new PlayerBotsResurrection();
     new PlayerBotsWorldEvents();
 }

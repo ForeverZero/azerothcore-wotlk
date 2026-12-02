@@ -222,6 +222,10 @@ While nearby party members are still fighting, shaman bots can use Reincarnation
 Rebirth, giving fallen healers and tanks priority. Warlock bots prepare a Soulstone out of combat and bind it
 to an eligible healer or tank. The abilities use their normal spell and item cooldowns.
 
+`PlayerBots.Cheats.HealerBattleResurrection` defaults to 1. Every healer bot can cast Rebirth during combat,
+with a two-minute cooldown per healer after a successful cast. Range, line of sight, casting time, and mana still
+apply. Set the option to 0 and reload the configuration to use the normal class rules for subsequent casts.
+
 A bot goes offline when it is removed from the group. All bots you created go offline when you log out, leave your
 group, or the group disbands. The characters and their group memberships are held in memory.
 

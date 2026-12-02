@@ -96,3 +96,9 @@ PlayerBots.DamageMultiplier.Level.80 = 1.5
 #     Range: 0.0 to 10.0
 #     Default: 0.5
 PlayerBots.Healer.ManaCostMultiplier = 0.5
+
+# PlayerBots.Cheats.HealerBattleResurrection
+#     Allow every healer bot to cast Rebirth in combat with a two-minute cooldown per caster.
+#     Disabled uses normal class resurrection rules. Changes take effect on configuration reload.
+#     Default: 1 (enabled)
+PlayerBots.Cheats.HealerBattleResurrection = 1
