@@ -4252,7 +4252,7 @@ float RoomAt(Position const& point, std::vector<Player const*> const& members, f
 
 std::optional<Position> FindSpot(Player& player, EncounterPlan const& plan, Position const& center,
     std::initializer_list<float> radii, std::vector<Player const*> const& members, float bearing,
-    float spacing = SplashSpacing, bool requireRoom = false)
+    float spacing = SplashSpacing)
 {
     float bestScore = -10000.0f;
     std::optional<Position> best;
@@ -4268,9 +4268,6 @@ std::optional<Position> FindSpot(Player& player, EncounterPlan const& plan, Posi
                 continue;
 
             float const room = RoomAt(point, members, spacing);
-            if (requireRoom && room < spacing)
-                continue;
-
             float const score = 4.0f * room - player.GetExactDist2d(point) - std::abs(float(step)) * 1.8f;
             if (score <= bestScore || !RouteAvoidsHazards(player, point, plan.Hazards))
                 continue;
@@ -4308,7 +4305,6 @@ void AddWormHazards(Player& player, Creature& worm, EncounterPlan& plan, bool& s
             AddCircle(plan.Hazards, *marked, 10.0f, marked->GetGUID());
     }
 
-    Unit const* victim = worm.GetVictim();
     if (!IsMobile(worm))
         return;
 
@@ -4323,17 +4319,12 @@ void AddWormHazards(Player& player, Creature& worm, EncounterPlan& plan, bool& s
     };
     bool const spewing = castsSpew(CURRENT_GENERIC_SPELL) || castsSpew(CURRENT_CHANNELED_SPELL) ||
         HasEncounterAura(worm, AcidSpew) || HasEncounterAura(worm, MoltenSpew);
-    if (victim == &player && !spewing)
+    if (!spewing)
         return;
-    auto addFront = [&](float facing)
-    {
-        Position const end(worm.GetPositionX() + std::cos(facing), worm.GetPositionY() + std::sin(facing),
-            worm.GetPositionZ());
-        plan.Hazards.push_back({ worm.GetPosition(), end, 57.0f, worm.GetGUID(), false, float(M_PI) / 3.0f });
-    };
-    addFront(worm.GetOrientation());
-    if (!spewing && victim && !worm.HasInArc(float(M_PI) / 6.0f, victim))
-        addFront(worm.GetAbsoluteAngle(victim));
+    float const facing = worm.GetOrientation();
+    Position const end(worm.GetPositionX() + std::cos(facing), worm.GetPositionY() + std::sin(facing),
+        worm.GetPositionZ());
+    plan.Hazards.push_back({ worm.GetPosition(), end, 57.0f, worm.GetGUID(), false, float(M_PI) / 3.0f });
 }
 
 void PlanTankPosition(Player& player, Creature& worm, EncounterPlan& plan,
@@ -4344,7 +4335,6 @@ void PlanTankPosition(Player& player, Creature& worm, EncounterPlan& plan,
 
     float const outward = ArenaCenter.GetAbsoluteAngle(worm.GetPosition());
     float const angle = worm.GetAbsoluteAngle(player.GetPosition());
-    bool const isolated = RoomAt(player, members, SplashSpacing) >= 11.0f;
     bool const safe = HazardClearance(worm, plan.Hazards) >= 0.0f;
     if (safe && player.IsWithinMeleeRange(&worm) && plan.FaceWhileMoving && player.GetHealthPct() < 76.0f &&
         HazardClearance(player, plan.Hazards) >= 0.0f)
@@ -4352,7 +4342,7 @@ void PlanTankPosition(Player& player, Creature& worm, EncounterPlan& plan,
         StopPointMovement(player);
         return;
     }
-    if (safe && isolated && player.IsWithinMeleeRange(&worm) && std::cos(angle - outward) > 0.25f)
+    if (safe && player.IsWithinMeleeRange(&worm) && std::cos(angle - outward) > 0.25f)
         return;
 
     float const reach = std::max(3.0f, worm.GetMeleeRange(&player) - 0.8f);
@@ -4502,7 +4492,7 @@ bool Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
         else
             StopPointMovement(player);
 
-        if (sprayed || melee)
+        if (sprayed || (melee && (!focus || !player.IsWithinMeleeRange(focus))))
         {
             plan.Hold = true;
             plan.HoldTaunt = assigned;
@@ -4546,11 +4536,11 @@ bool Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
     }
 
     plan.Target = healer ? healTarget : focus;
-    if (heroic && healer && healTarget && healTarget->GetHealthPct() < 88.0f && PressureOn(*healTarget, exposed).Attacker &&
+    if ((healer || !melee) && plan.Target &&
         HazardClearance(player, plan.Hazards) >= 0.0f &&
-        player.IsWithinDistInMap(healTarget, 38.0f) && player.IsWithinLOSInMap(healTarget))
+        player.IsWithinDistInMap(plan.Target, 30.0f) && player.IsWithinLOSInMap(plan.Target))
     {
-        // Finish healing from here. MoveForEncounter can still evacuate real hazards.
+        // Keep casting from a safe position until a mechanic requires moving.
         StopPointMovement(player);
         return true;
     }
@@ -4563,18 +4553,21 @@ bool Plan(Player& player, Player& owner, BotTalentBuild const& build, InstanceSc
     float const bearing = float(slot) * 2.0f * float(M_PI) / float(members.size() + 1);
     if (melee)
     {
-        constexpr float meleeSpacing = 10.5f;
         for (Creature* worm : exposed)
         {
-            if (player.IsWithinMeleeRange(worm) && RoomAt(player, members, meleeSpacing) >= meleeSpacing &&
+            if (player.IsWithinMeleeRange(worm) && player.IsWithinLOSInMap(worm) &&
                 HazardClearance(player, plan.Hazards) >= 0.0f)
             {
                 plan.Target = worm;
+                StopPointMovement(player);
                 return true;
             }
+        }
 
+        for (Creature* worm : exposed)
+        {
             float const reach = std::max(3.0f, player.GetMeleeRange(worm) - 0.5f);
-            if (auto point = FindSpot(player, plan, *worm, { reach }, members, bearing, meleeSpacing, true))
+            if (auto point = FindSpot(player, plan, *worm, { reach }, members, bearing))
             {
                 plan.Target = worm;
                 plan.MoveTo = point;
