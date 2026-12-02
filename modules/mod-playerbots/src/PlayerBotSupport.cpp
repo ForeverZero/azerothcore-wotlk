@@ -45,6 +45,7 @@
 #include <cmath>
 #include <initializer_list>
 #include <list>
+#include <map>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -4793,9 +4794,9 @@ bool IsCastingEncounterSpell(Unit const& caster, uint32 spellId)
     return false;
 }
 
-bool TryEncounterInterrupt(Player& player, Unit& target, bool priority)
+bool TryEncounterInterrupt(Player& player, Unit& target, bool priority, bool checkOnly = false)
 {
-    if (!CanKick(target))
+    if (!CanKick(target) || player.IsCrowdControlled())
         return false;
 
     if (player.getClass() == CLASS_WARLOCK)
@@ -4810,6 +4811,9 @@ bool TryEncounterInterrupt(Player& player, Unit& target, bool priority)
             if (!spell || !pet->HasSpell(id) || pet->HasSpellCooldown(id) ||
                 !pet->IsWithinDistInMap(&target, spell->GetMaxRange(false, pet)) || !pet->IsWithinLOSInMap(&target))
                 continue;
+
+            if (checkOnly)
+                return true;
 
             ObjectGuid const guid = pet->GetGUID();
             if (pet->CastSpell(&target, spell, false) != SPELL_CAST_OK)
@@ -4837,7 +4841,7 @@ bool TryEncounterInterrupt(Player& player, Unit& target, bool priority)
 
     auto interrupt = [&](uint32 first)
     {
-        if (!busy)
+        if (!busy && !checkOnly)
             return TryCombatSpell(player, target, first);
 
         SpellInfo const* spell = ReadySpell(player, first);
@@ -4846,6 +4850,9 @@ bool TryEncounterInterrupt(Player& player, Unit& target, bool priority)
             (spell->PowerType < uint32(MAX_POWERS) && spell->PowerType != POWER_RUNE &&
              int32(player.GetPower(Powers(spell->PowerType))) < spell->CalcPowerCost(&player, spell->GetSchoolMask())))
             return false;
+
+        if (checkOnly)
+            return true;
 
         player.InterruptNonMeleeSpells(false);
         return player.CastSpell(&target, spell, false) == SPELL_CAST_OK;
@@ -5101,6 +5108,11 @@ bool IsPet(Unit const& champion)
     return champion.GetEntry() == 35465 || champion.GetEntry() == 35610;
 }
 
+bool IsChampion(Unit const& unit)
+{
+    return unit.IsCreature() && unit.GetEntry() >= 34441 && unit.GetEntry() <= 34475;
+}
+
 bool IsDisabled(Unit const& champion)
 {
     return IsEncounterCrowdControlled(champion) || champion.IsCrowdControlled();
@@ -5149,7 +5161,7 @@ Pressure GetPressure(Player const& ally, std::vector<Unit*> const& opponents)
     return pressure;
 }
 
-bool NeedsInterrupt(Unit const& champion)
+bool NeedsInterrupt(Unit const& champion, bool heroic)
 {
     for (CurrentSpellTypes type : { CURRENT_GENERIC_SPELL, CURRENT_CHANNELED_SPELL })
         if (Spell const* cast = champion.GetCurrentSpell(type); cast && cast->getState() != SPELL_STATE_FINISHED)
@@ -5161,7 +5173,9 @@ bool NeedsInterrupt(Unit const& champion)
 
             if (!spell->IsPositive())
                 if (Unit const* target = cast->m_targets.GetUnitTarget(); target && target->IsPlayer() &&
-                    target->GetHealthPct() < 50.0f)
+                    (target->GetHealthPct() < (heroic ? 60.0f : 50.0f) ||
+                        (heroic && (spell->HasAura(SPELL_AURA_MOD_FEAR) || spell->HasAura(SPELL_AURA_MOD_CONFUSE) ||
+                            spell->HasAura(SPELL_AURA_MOD_STUN) || spell->HasAura(SPELL_AURA_MOD_SILENCE)))))
                     return true;
         }
 
@@ -5306,7 +5320,9 @@ Player* PlanHealing(Player& player, Player& owner, std::vector<Unit*> const& opp
 
     plan.Target = selected;
     float const health = selected->GetHealthPct();
-    if (!plan.UrgentAction && selectedPressure.Attackers && health < (selectedPressure.Attackers >= 2 ? 65.0f : 40.0f))
+    float const rescueHealth = player.GetMap()->IsHeroic() ? 82.0f : 65.0f;
+    if (!plan.UrgentAction && selectedPressure.Attackers &&
+        health < (selectedPressure.Attackers >= 2 ? rescueHealth : 40.0f))
     {
         if (player.getClass() == CLASS_PRIEST && !selected->HasAura(PainSuppression) &&
             !selected->HasAura(GuardianSpirit))
@@ -5335,7 +5351,8 @@ void PlanKite(Player& player, Player& owner, BotTalentBuild const& build, Encoun
         return;
 
     bool const ranged = GetCombatBehavior(build).Style != CombatStyle::Melee;
-    float const threshold = ranged ? (pressure.Melee > 1 ? 78.0f : 53.0f) : 40.0f;
+    float const threshold = pressure.Melee > 1 && player.GetMap()->IsHeroic() ? (ranged ? 85.0f : 65.0f) :
+        ranged ? (pressure.Melee > 1 ? 78.0f : 53.0f) : 40.0f;
     if (player.GetHealthPct() >= threshold)
         return;
 
@@ -5511,12 +5528,123 @@ Player* PressuredAlly(Player const& player, Player const& owner, Unit const& ene
     return ally;
 }
 
+Unit* SharedFocus(Player& player, std::vector<Unit*> const& opponents)
+{
+    struct Focus
+    {
+        ObjectGuid Target;
+        TimePoint Until{};
+    };
+    static thread_local std::map<std::pair<uint32, ObjectGuid>, Focus> active;
+    TimePoint const now = GameTime::Now();
+    std::erase_if(active, [&](auto const& entry) { return entry.second.Until <= now; });
+    Group const* group = player.GetGroup();
+    Focus& focus = active[{ player.GetInstanceId(), group ? group->GetGUID() : player.GetGUID() }];
+    Unit* held = focus.Target ? ObjectAccessor::GetUnit(player, focus.Target) : nullptr;
+    auto eligible = [](Unit const* enemy)
+    {
+        return enemy && enemy->IsAlive() && IsChampion(*enemy) && CanDamage(*enemy, false);
+    };
+    if (eligible(held))
+        return held;
+
+    Unit* best = nullptr;
+    auto score = [](Unit const& enemy)
+    {
+        return std::tuple(enemy.GetHealthPct() >= 18.0f, !IsHealer(enemy),
+            enemy.GetHealthPct(), enemy.GetGUID().GetRawValue());
+    };
+    for (Unit* enemy : opponents)
+        if (eligible(enemy) && (!best || score(*enemy) < score(*best)))
+            best = enemy;
+
+    focus = { best ? best->GetGUID() : ObjectGuid::Empty, now + Seconds{4} };
+    return best;
+}
+
+bool PlanFriendlyDispel(Player& player, Player& owner, std::vector<Unit*> const& opponents, EncounterPlan& plan)
+{
+    Player* target = nullptr;
+    uint32 ability = 0;
+    int best = 0;
+    for (uint32 first : { 527u, 528u, 552u, 4987u, 1152u, 2782u, 2893u, 475u, 51886u, 526u })
+    {
+        SpellInfo const* spell = ReadySpell(player, first);
+        if (!spell)
+            continue;
+        uint32 mask = 0;
+        for (SpellEffectInfo const& effect : spell->Effects)
+            if (effect.Effect == SPELL_EFFECT_DISPEL)
+                mask |= SpellInfo::GetDispelMask(DispelType(effect.MiscValue));
+        if (!mask)
+            continue;
+
+        VisitHealingParty(player, owner, [&](Player& ally)
+        {
+            if ((!player.IsWithinDistInMap(&ally, spell->GetMaxRange(true, &player)) ||
+                !player.IsWithinLOSInMap(&ally)) && &ally != &player)
+                return;
+            if ((mask & SpellInfo::GetDispelMask(DISPEL_MAGIC)) && ally.HasAura(ChampionUnstableAffliction))
+                return;
+
+            DispelChargesList auras;
+            ally.GetDispellableAuraList(&player, mask, auras, spell);
+            int const pressure = int(GetPressure(ally, opponents).Attackers);
+            for (auto const& entry : auras)
+            {
+                SpellInfo const* aura = entry.first->GetSpellInfo();
+                bool const control = aura->HasAura(SPELL_AURA_MOD_FEAR) || aura->HasAura(SPELL_AURA_MOD_STUN) ||
+                    aura->HasAura(SPELL_AURA_MOD_CONFUSE) || aura->HasAura(SPELL_AURA_MOD_SILENCE) ||
+                    aura->HasAura(SPELL_AURA_MOD_ROOT);
+                bool const dot = aura->HasAura(SPELL_AURA_PERIODIC_DAMAGE) ||
+                    aura->HasAura(SPELL_AURA_PERIODIC_DAMAGE_PERCENT);
+                if (!control && (!pressure || (!dot && !aura->HasAura(SPELL_AURA_MOD_HEALING_PCT))))
+                    continue;
+                int const score = (control ? 100 : 35) + pressure * 15 + int(100.0f - ally.GetHealthPct()) / 3 +
+                    (control && (PartyRole(ally) & lfg::PLAYER_ROLE_HEALER) ? 80 : 0);
+                if (score > best)
+                {
+                    best = score;
+                    target = &ally;
+                    ability = first;
+                }
+            }
+        });
+    }
+    return target && SetAction(player, *target, plan, { ability }, best >= 160);
+}
+
+bool AssignedInterrupt(Player& player, Player& owner, Unit& enemy)
+{
+    if (!TryEncounterInterrupt(player, enemy, true, true))
+        return false;
+    auto score = [&](Player const& candidate)
+    {
+        return std::tuple(bool(PartyRole(candidate) & lfg::PLAYER_ROLE_HEALER),
+            candidate.GetExactDistSq(&enemy), candidate.GetGUID().GetRawValue());
+    };
+    uint32 ahead = 0;
+    VisitHealingParty(player, owner, [&](Player& candidate)
+    {
+        if (&candidate != &player && IsManagedBot(candidate) && score(candidate) < score(player) &&
+            TryEncounterInterrupt(candidate, enemy, true, true))
+            ++ahead;
+    });
+    if (!ahead)
+        return true;
+
+    Spell* cast = enemy.GetCurrentSpell(CURRENT_GENERIC_SPELL);
+    if (!cast)
+        cast = enemy.GetCurrentSpell(CURRENT_CHANNELED_SPELL);
+    return ahead == 1 && cast && cast->GetCastTimeRemaining() <= 500;
+}
+
 void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterPlan& plan)
 {
     std::vector<Unit*> opponents;
     auto visit = [&](Unit& enemy)
     {
-        if (((enemy.GetEntry() >= 34441 && enemy.GetEntry() <= 34475) || IsPet(enemy)) &&
+        if ((IsChampion(enemy) || IsPet(enemy)) &&
             player.IsWithinDistInMap(&enemy, CombatAssistRange) &&
             std::ranges::find(opponents, &enemy) == opponents.end())
             opponents.push_back(&enemy);
@@ -5554,6 +5682,10 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
     };
     std::ranges::sort(opponents, {}, focusScore);
     Unit* focus = canFocus(*opponents.front()) ? opponents.front() : nullptr;
+    bool const heroic = player.GetMap()->IsHeroic();
+    Unit* shared = heroic ? SharedFocus(player, opponents) : nullptr;
+    if (shared && canFocus(*shared) && std::ranges::find(opponents, shared) != opponents.end())
+        focus = shared;
     if (Guardian* pet = player.GetGuardianPet(); pet && pet->GetVictim() &&
         IsEncounterCrowdControlled(*pet->GetVictim()))
         StopCombatPet(player);
@@ -5572,19 +5704,30 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
 
     // Preserve sustained healing while a raid member is being burned down.
     bool const savingPatient = patient && patient->GetHealthPct() < 55.0f && GetPressure(*patient, opponents).Attackers;
-    if (plan.UrgentAction || savingPatient)
+    if (plan.UrgentAction)
         return;
 
     for (Unit* enemy : opponents)
-        if (CanKick(*enemy) && NeedsInterrupt(*enemy))
+        if ((!savingPatient || heroic) && CanKick(*enemy) && NeedsInterrupt(*enemy, heroic) &&
+            (!heroic || AssignedInterrupt(player, owner, *enemy)))
             plan.InterruptTargets.push_back(enemy);
 
     plan.PrioritizeInterrupts = true;
+    if (heroic && plan.InterruptTargets.empty() && PlanFriendlyDispel(player, owner, opponents, plan))
+    {
+        if (!savingPatient || plan.UrgentAction)
+            return;
+        plan.PrioritySpell = 0;
+        plan.ActionTarget = nullptr;
+    }
+    if (savingPatient)
+        return;
     std::vector<Unit*> peel;
     for (Unit* enemy : opponents)
         if (Player* ally = PressuredAlly(player, owner, *enemy); ally && !IsDisabled(*enemy) &&
             (!IsHealer(*enemy) || enemy != focus) &&
-            (ally->GetHealthPct() < 72.0f || (PartyRole(*ally) & lfg::PLAYER_ROLE_HEALER)) &&
+            (ally->GetHealthPct() < 72.0f || (PartyRole(*ally) & lfg::PLAYER_ROLE_HEALER) ||
+                (heroic && GetPressure(*ally, opponents).Attackers >= 2)) &&
             (IsMelee(*enemy) || enemy->IsNonMeleeSpellCast(false)))
             peel.push_back(enemy);
 
@@ -5637,7 +5780,7 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
         return;
 
     for (Unit* threat : peel)
-        if (PlanPeel(player, owner, *threat, plan, threat != focus))
+        if (PlanPeel(player, owner, *threat, plan, threat != (shared ? shared : focus)))
             return;
 
     if (focus && build.Role != BotRole::Healer && PlanOffensiveUtility(player, *focus, plan))
@@ -5645,9 +5788,26 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
 
     // Take spare healers out of the fight independently of the current peel target.
     for (Unit* enemy : opponents)
-        if (enemy != focus && IsHealer(*enemy) && PlanPeel(player, owner, *enemy, plan, true))
+        if (enemy != (shared ? shared : focus) && IsHealer(*enemy) && PlanPeel(player, owner, *enemy, plan, true))
             return;
 }
+}
+
+bool HasHeroicChampionFocus(Player const& player, Unit const& attacker)
+{
+    if (player.GetMapId() != TrialOfTheCrusader || !player.GetMap()->IsHeroic() || !Champions::IsChampion(attacker))
+        return false;
+    InstanceScript* instance = player.GetInstanceScript();
+    if (!instance || instance->GetBossState(FactionChampions) != IN_PROGRESS)
+        return false;
+
+    std::vector<Unit*> champions;
+    VisitOpponents(player, player, [&](Unit& opponent)
+    {
+        if (Champions::IsChampion(opponent))
+            champions.push_back(&opponent);
+    }, true);
+    return Champions::GetPressure(player, champions).Attackers >= 2;
 }
 
 void PlanTwinValkyr(Player& player, Player& owner, BotTalentBuild const& build, EncounterPlan& plan)
@@ -13048,6 +13208,11 @@ bool HasEncounterPhase(Player const& player)
 {
     return IsInObsidianTwilight(player) || Ulduar::InAlgalonPhase(player) || Ulduar::Yogg::InIllusion(player) ||
         Icecrown::InDream(player) || IsInFrostmourne(player);
+}
+
+bool IsHeroicChampionFocus(Player const& player, Unit const& attacker)
+{
+    return HasHeroicChampionFocus(player, attacker);
 }
 
 bool UpdateEncounterVehicle(Player& player, Player& owner, BotTalentBuild const& build, BotCombatState& state,

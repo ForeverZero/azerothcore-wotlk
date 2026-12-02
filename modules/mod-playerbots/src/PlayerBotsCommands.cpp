@@ -83,6 +83,8 @@ using PlayerBots::BotTalentBuild;
 std::atomic<bool> HealerBattleResurrection{true};
 std::atomic<bool> HealerLayOnHands{true};
 std::atomic<bool> JormungarDamageReduction{true};
+constexpr uint32 DefaultChampionFocusReduction = 30;
+std::atomic<uint32> ChampionFocusReduction{DefaultChampionFocusReduction};
 
 struct ClassName
 {
@@ -1636,6 +1638,7 @@ public:
 
     void ModifyMeleeDamage(Unit* target, Unit* attacker, uint32& damage) override
     {
+        ReduceChampionFocusDamage(target, attacker, damage);
         ScaleDamage(target, attacker, damage);
     }
 
@@ -1643,6 +1646,7 @@ public:
     {
         if (damage > 0 && ReduceJormungarDamage(target, spell))
             damage /= 10;
+        ReduceChampionFocusDamage(target, attacker, damage);
         ScaleDamage(target, attacker, damage);
     }
 
@@ -1653,11 +1657,24 @@ public:
         {
             if (ReduceJormungarDamage(target, spell))
                 damage /= 10;
+            ReduceChampionFocusDamage(target, attacker, damage);
             ScaleDamage(target, attacker, damage);
         }
     }
 
 private:
+    template <typename Damage>
+    static void ReduceChampionFocusDamage(Unit const* target, Unit const* attacker, Damage& damage)
+    {
+        uint32 const percent = ChampionFocusReduction.load(std::memory_order_relaxed);
+        if (!percent || damage <= 0 || !target || !attacker || target->GetMapId() != MAP_TRIAL_OF_THE_CRUSADER)
+            return;
+
+        Player const* bot = target->ToPlayer();
+        if (bot && RegisteredBotRole(*bot) == BotRole::Dps && PlayerBots::IsHeroicChampionFocus(*bot, *attacker))
+            damage = static_cast<Damage>(uint64(damage) * (100 - percent) / 100);
+    }
+
     static bool ReduceJormungarDamage(Unit const* target, SpellInfo const* spell)
     {
         if (!spell || !target || !target->IsPlayer() || target->GetMapId() != 649 ||
@@ -1734,6 +1751,10 @@ public:
         HealerLayOnHands.store(sConfigMgr->GetOption<bool>("PlayerBots.Cheats.HealerLayOnHands", true),
             std::memory_order_relaxed);
         JormungarDamageReduction.store(sConfigMgr->GetOption<bool>("PlayerBots.Cheats.JormungarDamageReduction", true),
+            std::memory_order_relaxed);
+        uint32 const focusReduction = sConfigMgr->GetOption<uint32>("PlayerBots.Cheats.ChampionFocusReductionPercent",
+            DefaultChampionFocusReduction);
+        ChampionFocusReduction.store(focusReduction <= 100 ? focusReduction : DefaultChampionFocusReduction,
             std::memory_order_relaxed);
         for (uint32 level = 1; level <= MaxBotDamageLevel; ++level)
         {

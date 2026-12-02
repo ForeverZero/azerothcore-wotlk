@@ -8,6 +8,7 @@
 #include <optional>
 
 class Player;
+class Unit;
 
 namespace PlayerBots
 {
@@ -76,6 +77,7 @@ bool PrepareHunterPet(Player& player, uint32& entry);
 inline constexpr uint32 Rebirth = 20484;
 inline constexpr uint32 LayOnHands = 633;
 bool TryHealerLayOnHands(Player& player, Player& owner);
+bool IsHeroicChampionFocus(Player const& player, Unit const& attacker);
 bool ResurrectNearbyParty(Player& player, bool battle = false, bool grantRebirth = false);
 bool TryBattleSelfResurrection(Player& player);
 void RestockReincarnation(Player& player);

@@ -110,3 +110,10 @@ PlayerBots.Cheats.JormungarDamageReduction = 1
 # Let healer bots cast Lay on Hands in combat with a two-minute cooldown per caster.
 # Default: 1 (enabled)
 PlayerBots.Cheats.HealerLayOnHands = 1
+
+# Damage reduction for DPS bots pressured by at least two champions in heroic Faction Champions.
+# This affects damage from champions only. Set to 0 to disable. Reload config to apply.
+# Out-of-range values fall back to the default.
+# Range: 0 to 100
+# Default: 30
+PlayerBots.Cheats.ChampionFocusReductionPercent = 30
