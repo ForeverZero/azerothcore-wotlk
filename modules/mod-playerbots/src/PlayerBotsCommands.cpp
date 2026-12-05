@@ -85,6 +85,8 @@ std::atomic<bool> HealerLayOnHands{true};
 std::atomic<bool> JormungarDamageReduction{true};
 constexpr uint32 DefaultChampionFocusReduction = 30;
 std::atomic<uint32> ChampionFocusReduction{DefaultChampionFocusReduction};
+constexpr float DefaultTankThreatMultiplier = 2.0f;
+std::atomic<float> TankThreatMultiplier{DefaultTankThreatMultiplier};
 
 struct ClassName
 {
@@ -1624,7 +1626,17 @@ class PlayerBotsCombatModifiers final : public UnitScript
 public:
     PlayerBotsCombatModifiers() : UnitScript("PlayerBotsCombatModifiers", true,
         { UNITHOOK_MODIFY_MELEE_DAMAGE, UNITHOOK_MODIFY_SPELL_DAMAGE_TAKEN,
-          UNITHOOK_MODIFY_PERIODIC_DAMAGE_AURAS_TICK, UNITHOOK_MODIFY_SPELL_MANA_COST }) { }
+          UNITHOOK_MODIFY_PERIODIC_DAMAGE_AURAS_TICK, UNITHOOK_MODIFY_SPELL_MANA_COST,
+          UNITHOOK_MODIFY_GENERATED_THREAT }) { }
+
+    void ModifyGeneratedThreat(Unit const& owner, Unit const& source, float& amount) override
+    {
+        float const multiplier = TankThreatMultiplier.load(std::memory_order_relaxed);
+        Player const* player = source.ToPlayer();
+        if (multiplier != 1.0f && player && owner.IsCreature() && !owner.IsControlledByPlayer() &&
+            RegisteredBotRole(*player) == BotRole::Tank)
+            amount *= multiplier;
+    }
 
     void ModifySpellManaCost(Player const& caster, SpellInfo const&, int32& cost) override
     {
@@ -1750,6 +1762,8 @@ public:
             std::memory_order_relaxed);
         HealerLayOnHands.store(sConfigMgr->GetOption<bool>("PlayerBots.Cheats.HealerLayOnHands", true),
             std::memory_order_relaxed);
+        TankThreatMultiplier.store(ReadBotMultiplier("PlayerBots.Cheats.TankThreatMultiplier",
+            DefaultTankThreatMultiplier, 1.0f), std::memory_order_relaxed);
         JormungarDamageReduction.store(sConfigMgr->GetOption<bool>("PlayerBots.Cheats.JormungarDamageReduction", true),
             std::memory_order_relaxed);
         uint32 const focusReduction = sConfigMgr->GetOption<uint32>("PlayerBots.Cheats.ChampionFocusReductionPercent",

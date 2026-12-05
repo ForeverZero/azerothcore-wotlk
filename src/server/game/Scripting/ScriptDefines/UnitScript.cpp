@@ -44,6 +44,12 @@ void ScriptMgr::ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& dama
     CALL_ENABLED_HOOKS(UnitScript, UNITHOOK_MODIFY_SPELL_DAMAGE_TAKEN, script->ModifySpellDamageTaken(target, attacker, damage, spellInfo));
 }
 
+void ScriptMgr::ModifyGeneratedThreat(Unit const& owner, Unit const& source, float& amount)
+{
+    CALL_ENABLED_HOOKS(UnitScript, UNITHOOK_MODIFY_GENERATED_THREAT,
+        script->ModifyGeneratedThreat(owner, source, amount));
+}
+
 void ScriptMgr::ModifySpellManaCost(Player const& caster, SpellInfo const& spellInfo, int32& cost)
 {
     CALL_ENABLED_HOOKS(UnitScript, UNITHOOK_MODIFY_SPELL_MANA_COST,

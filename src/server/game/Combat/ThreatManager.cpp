@@ -32,6 +32,7 @@
 #include "MotionMaster.h"
 #include "ObjectAccessor.h"
 #include "Player.h"
+#include "ScriptMgr.h"
 #include "SpellAuraEffects.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
@@ -443,7 +444,11 @@ void ThreatManager::AddThreat(Unit* target, float amount, SpellInfo const* spell
 
     // apply threat modifiers to the amount
     if (!ignoreModifiers)
+    {
         amount = CalculateModifiedThreat(amount, target, spell);
+        if (amount > 0.0f)
+            sScriptMgr->ModifyGeneratedThreat(*_owner, *target, amount);
+    }
 
     // the owner's AI sees the threat once, before any of it is redirected; the redirected shares are not reported again
     if (!ignoreRedirects)

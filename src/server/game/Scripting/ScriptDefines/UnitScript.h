@@ -45,6 +45,7 @@ enum UnitHook
     UNITHOOK_ON_UNIT_DEATH,
     UNITHOOK_ON_UNIT_SET_SHAPESHIFT_FORM,
     UNITHOOK_MODIFY_SPELL_MANA_COST,
+    UNITHOOK_MODIFY_GENERATED_THREAT,
     UNITHOOK_END
 };
 
@@ -76,6 +77,7 @@ public:
 
     // Adjusts a player's computed spell mana cost before affordability checks and payment.
     virtual void ModifySpellManaCost(Player const& /*caster*/, SpellInfo const& /*spellInfo*/, int32& /*cost*/) { }
+    virtual void ModifyGeneratedThreat(Unit const& /*owner*/, Unit const& /*source*/, float& /*amount*/) { }
 
     // Called when Heal is Recieved
     virtual void ModifyHealReceived(Unit* /*target*/, Unit* /*healer*/, uint32& /*heal*/, SpellInfo const* /*spellInfo*/) { }
