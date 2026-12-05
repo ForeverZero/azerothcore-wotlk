@@ -5931,6 +5931,7 @@ std::optional<Position> PullPosition(Player& tank, Unit const& burrower, std::ve
 void PlanTanks(Player& player, Player& owner, Creature& boss, bool exposed, EncounterPlan& plan,
     std::vector<Unit*> const& burrowers, std::vector<DynamicObject*> const& ice)
 {
+    bool const heroic = player.GetMap()->IsHeroic();
     auto tanks = EncounterTanks(player, player);
     if (std::ranges::find(tanks, &player) == tanks.end())
         tanks.push_back(&player);
@@ -5960,6 +5961,7 @@ void PlanTanks(Player& player, Player& owner, Creature& boss, bool exposed, Enco
     Unit* loose = nullptr;
     Unit* towing = nullptr;
     Unit* ready = nullptr;
+    std::vector<Player const*> pickupAssignments;
     for (std::size_t i = 0; i < burrowers.size(); ++i)
     {
         Unit* burrower = burrowers[i];
@@ -5974,12 +5976,28 @@ void PlanTanks(Player& player, Player& owner, Creature& boss, bool exposed, Enco
             else if (!towing || player.GetExactDist(*burrower) > player.GetExactDist(*towing))
                 towing = burrower;
         }
-        else if (std::ranges::find(tanks, victim) == tanks.end() && tanks[i % tanks.size()] == &player &&
-            (!loose || player.GetExactDist(*burrower) < player.GetExactDist(*loose)))
-            loose = burrower;
+        else if (std::ranges::find(tanks, victim) == tanks.end())
+        {
+            Player const* pickup = tanks[i % tanks.size()];
+            if (heroic)
+            {
+                auto score = [&](Player const* tank)
+                {
+                    bool const inTauntRange = tank->IsWithinDistInMap(burrower, 30.0f) &&
+                        tank->IsWithinLOSInMap(burrower);
+                    return std::tuple(tank->IsCrowdControlled(), !inTauntRange,
+                        std::ranges::count(pickupAssignments, tank),
+                        tank->GetExactDistSq(burrower), tank->GetGUID());
+                };
+                pickup = *std::ranges::min_element(tanks, {}, score);
+                pickupAssignments.push_back(pickup);
+            }
+            if (pickup == &player && (!loose || player.GetExactDist(*burrower) < player.GetExactDist(*loose)))
+                loose = burrower;
+        }
     }
 
-    if (loose && player.IsWithinDistInMap(loose, 28.0f) && player.IsWithinLOSInMap(loose))
+    if (loose && player.IsWithinDistInMap(loose, heroic ? 30.0f : 28.0f) && player.IsWithinLOSInMap(loose))
     {
         plan.HoldTaunt = loose;
         plan.TauntWhileMoving = true;
@@ -5988,12 +6006,19 @@ void PlanTanks(Player& player, Player& owner, Creature& boss, bool exposed, Enco
     if (towing || loose)
     {
         plan.Hold = true;
-        if (towing)
+        if (heroic && loose && (!plan.HoldTaunt || !player.IsWithinMeleeRange(loose)))
+        {
+            Position point = player.GetPosition();
+            float const distance = std::clamp(player.GetExactDist2d(loose) - 5.0f, 2.0f, 20.0f);
+            player.MovePositionToFirstCollision(point, distance, player.GetRelativeAngle(loose));
+            plan.MoveTo = point;
+        }
+        else if (towing && (!heroic || !loose))
         {
             if (auto point = PullPosition(player, *towing, ice, plan); point && player.GetExactDist(*point) > 1.0f)
                 plan.MoveTo = point;
         }
-        else if (!plan.HoldTaunt)
+        else if (loose && !plan.HoldTaunt)
         {
             Position point = player.GetPosition();
             float const distance = std::clamp(player.GetExactDist2d(loose) - 22.0f, 3.0f, 20.0f);
@@ -6100,7 +6125,7 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
     std::vector<Creature*> spheres;
     Creature* spike = nullptr;
     bool const pursued = HasEncounterAura(player, Pursued);
-    bool sphereFalling = false;
+    std::size_t spheresFalling = 0;
     for (Creature* creature : RaidCreatures(player, { AnubarakBurrower, Scarab, FrostSphere, Spike }))
     {
         switch (creature->GetEntry())
@@ -6113,7 +6138,7 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
                 else if (CanAttack(player, *creature))
                     spheres.push_back(creature);
                 else if (creature->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE) && !creature->HasAura(FrostModel))
-                    sphereFalling = true;
+                    ++spheresFalling;
                 break;
             case Spike:
                 spike = creature;
@@ -6184,7 +6209,9 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
     }
 
     Creature* sphere = nullptr;
-    if (!sphereFalling && !spheres.empty() && GetCombatBehavior(build).Style == CombatStyle::Ranged)
+    bool const heroicUnderground = underground && player.GetMap()->IsHeroic();
+    bool const needsSphere = heroicUnderground ? ice.size() + spheresFalling < 2 : spheresFalling == 0;
+    if (needsSphere && !spheres.empty() && GetCombatBehavior(build).Style == CombatStyle::Ranged)
     {
         Unit const* runner = underground && spike ? spike->GetVictim() : nullptr;
         Unit const& anchor = runner ? *runner : *boss;
@@ -6195,7 +6222,7 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
         });
     }
 
-    if (underground && ice.empty() && sphere)
+    if (underground && sphere && (heroicUnderground || ice.empty()))
     {
         plan.Target = sphere;
         return;
@@ -6203,7 +6230,11 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
 
     Unit* ready = nullptr;
     for (Unit* add : burrowers)
-        if (OnPermafrost(*add, ice) && (!ready || add->GetHealthPct() < ready->GetHealthPct()))
+        if (OnPermafrost(*add, ice) &&
+            (!player.GetMap()->IsHeroic() || (add->GetVictim() && add->GetVictim()->IsPlayer() &&
+                ((PartyRole(*add->GetVictim()->ToPlayer()) & lfg::PLAYER_ROLE_TANK) ||
+                    add->GetVictim()->ToPlayer()->HasTankSpec()))) &&
+            (!ready || add->GetHealthPct() < ready->GetHealthPct()))
             ready = add;
 
     if (ready)
@@ -6216,8 +6247,34 @@ void Plan(Player& player, Player& owner, BotTalentBuild const& build, EncounterP
         plan.Target = sphere;
     else if (exposed)
         plan.Target = boss;
-    else if (!burrowers.empty())
+    else if (!burrowers.empty() || heroicUnderground)
         plan.Hold = true;
+}
+
+void TryBurrowerPickup(Player& player, Unit& target)
+{
+    if (target.GetVictim() == &player || player.IsNonMeleeSpellCast(false))
+        return;
+
+    // Use an immediate threat ability when the taunt is unavailable or the add has no victim yet.
+    switch (player.getClass())
+    {
+        case CLASS_WARRIOR:
+            if (!TryCombatSpell(player, target, 57755)) // Heroic Throw.
+                TryCombatSpell(player, target, ShieldSlam);
+            break;
+        case CLASS_PALADIN:
+            if (!TryCombatSpell(player, target, AvengersShield))
+                TryCombatSpell(player, target, HandOfReckoning);
+            break;
+        case CLASS_DEATH_KNIGHT:
+            if (!TryCombatSpell(player, target, DeathGrip))
+                TryCombatSpell(player, target, IcyTouch);
+            break;
+        case CLASS_DRUID:
+            TryCombatSpell(player, target, FeralFaerieFire);
+            break;
+    }
 }
 }
 
@@ -13464,7 +13521,12 @@ BotEncounterDecision UpdateEncounter(Player& player, Player& owner, BotTalentBui
     }
 
     if (plan.HoldTaunt && (!moved || plan.TauntWhileMoving))
-        TauntAssignedTarget(player, *plan.HoldTaunt);
+    {
+        Unit& target = *plan.HoldTaunt;
+        if (!TauntAssignedTarget(player, target) && target.GetEntry() == AnubarakBurrower &&
+            player.GetMapId() == TrialOfTheCrusader && player.GetMap()->IsHeroic())
+            AnubarakStrategy::TryBurrowerPickup(player, target);
+    }
 
     if (!moved && plan.GossipTarget && plan.GossipTarget->IsAIEnabled && !player.IsImmobilizedState())
     {
