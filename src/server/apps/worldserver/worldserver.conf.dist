@@ -4760,6 +4760,11 @@ ICC.Buff.Horde    = 73822
 
 WipeGunshipBlizzlike.Enable = 1
 
+# Allow Anub'arak's Frost Spheres to respawn on heroic difficulty as they do on normal.
+# A configuration reload applies to the next pull. Set to 0 to keep the original heroic supply.
+# Default: 1
+TrialOfTheCrusader.Cheats.HeroicFrostSphereRespawn = 1
+
 #
 #    Minigob.Manabonk.Enable
 #        Description: Enable/ Disable Minigob Manabonk

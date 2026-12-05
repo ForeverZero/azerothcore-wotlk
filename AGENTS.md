@@ -93,7 +93,8 @@ External modules live in `modules/`, each a subdir with its own `CMakeLists.txt`
 以及与戈莫克重叠时的穿刺换坦。
 
 双虫躲避读取毒池触发法术半径，预留生长余量，并在走向输出位或解毒搭档前检查沿途危险。
-英雄阿努巴拉克仅在场上无冻土且掘地者或地下追刺需要时补一个冰球，落地前暂停补球。
+阿努巴拉克的 BOT 恢复原先的冻土补给节奏。英雄冰球默认使用普通难度的补生机制，可在 worldserver
+配置中关闭 `TrialOfTheCrusader.Cheats.HeroicFrostSphereRespawn`，下次开战生效。
 十字军试炼各场首领战为萨满安排英勇／嗜血窗口，按原有冷却及疲倦、心满意足规则施放。
 英雄阵营冠军共享集火目标，按就绪状态分配主打断和补位，并优先为被控治疗与承压队友驱散。
 `PlayerBots.Cheats.ChampionFocusReductionPercent` 默认 30，英雄冠军集火输出 BOT 时生效，设为 0 可关闭。

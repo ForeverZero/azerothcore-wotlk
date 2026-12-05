@@ -15,6 +15,7 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "Config.h"
 #include "CreatureScript.h"
 #include "PassiveAI.h"
 #include "Player.h"
@@ -23,7 +24,23 @@
 #include "SpellAuraEffects.h"
 #include "SpellScript.h"
 #include "SpellScriptLoader.h"
+#include "WorldScript.h"
 #include "trial_of_the_crusader.h"
+#include <atomic>
+
+static std::atomic<bool> HeroicFrostSphereRespawn{true};
+
+class AnubarakTrialConfig final : public WorldScript
+{
+public:
+    AnubarakTrialConfig() : WorldScript("AnubarakTrialConfig", { WORLDHOOK_ON_AFTER_CONFIG_LOAD }) { }
+
+    void OnAfterConfigLoad(bool) override
+    {
+        HeroicFrostSphereRespawn.store(sConfigMgr->GetOption<bool>("TrialOfTheCrusader.Cheats.HeroicFrostSphereRespawn",
+            true), std::memory_order_relaxed);
+    }
+};
 
 enum AnubTexts
 {
@@ -220,7 +237,7 @@ struct boss_anubarak_trial : public BossAI
         events.RescheduleEvent(EVENT_SUBMERGE, 80s);
         if (IsHeroic())
             events.RescheduleEvent(EVENT_SPELL_SHADOW_STRIKE, 30s);
-        else
+        if (!IsHeroic() || HeroicFrostSphereRespawn.load(std::memory_order_relaxed))
             events.RescheduleEvent(EVENT_RESPAWN_SPHERE, 4s);
 
         // The scarabs submerge and despawn for their week-long respawn time, so they stay gone through wipes.
@@ -275,11 +292,11 @@ struct boss_anubarak_trial : public BossAI
                     uint8 i = startAt;
                     do
                     {
-                        if (Creature* sphere = ObjectAccessor::GetCreature(*me, _sphereGUIDs[i]))
-                            if (!sphere->HasAura(SPELL_FROST_SPHERE))
+                        Creature* sphere = ObjectAccessor::GetCreature(*me, _sphereGUIDs[i]);
+                        if (!sphere || !sphere->IsAlive() || !sphere->HasAura(SPELL_FROST_SPHERE))
+                            if (Creature* newSphere = me->SummonCreature(NPC_FROST_SPHERE, AnubLocs[i + 4]))
                             {
-                                if (Creature* newSphere = me->SummonCreature(NPC_FROST_SPHERE, AnubLocs[i + 4]))
-                                    _sphereGUIDs[i] = newSphere->GetGUID();
+                                _sphereGUIDs[i] = newSphere->GetGUID();
                                 break;
                             }
                         i = (i + 1) % 6;
@@ -939,6 +956,7 @@ class spell_gen_leeching_swarm_dmg : public SpellScript
 
 void AddSC_boss_anubarak_trial()
 {
+    new AnubarakTrialConfig();
     RegisterTrialOfTheCrusaderCreatureAI(boss_anubarak_trial);
     RegisterTrialOfTheCrusaderCreatureAI(npc_swarm_scarab);
     RegisterTrialOfTheCrusaderCreatureAI(npc_frost_sphere);
